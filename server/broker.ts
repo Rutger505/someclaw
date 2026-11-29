@@ -16,7 +16,6 @@ import {
   writeInflight,
   type Inflight,
 } from "./state";
-import { clearDeadTurns, parseTime } from "./sessions";
 import { generateTitle, TITLE_PREFIX } from "./title";
 import { pollCronNow, startCronPoller, trackCron } from "./cron";
 import { fullUntil, onUsage, pollUsage, rateLimitReset, startUsagePoller, usage } from "./usage";
@@ -187,7 +186,6 @@ function refresh() {
       ]);
       sessions = all.sessions.filter((s) => s.agent_alias === AGENT && !s.session_id.startsWith(TITLE_PREFIX));
       runningElsewhere = new Set(running.sessions.map((s) => s.session_id).filter((id) => convs.get(id)?.status !== "running"));
-      if (runningElsewhere.size) await clearDead(token);
       for (const s of sessions) {
         forgetIfRecreated(s);
         // First sighting counts as seen: only activity after that is unread.
@@ -212,27 +210,6 @@ function refresh() {
   const p = clients.size ? refresh() : Promise.resolve();
   p.then(() => setTimeout(poll, listDown ? DOWN_RETRY_MS : POLL_MS));
 })();
-
-// Turns the gateway still lists as running after a crash/restart (it doesn't reset them): they never finish, so the
-// conversation would look busy forever. Only checked while something runs outside someclaw.
-async function clearDead(token: string) {
-  try {
-    const { daemon_started_at } = await api<{ daemon_started_at: string }>(token, "/api/status");
-    const dead = clearDeadTurns(daemon_started_at);
-    if (!dead.length) return;
-    console.error(`broker: turns killed by a gateway restart (${daemon_started_at}), marked failed: ${dead.join(", ")}`);
-    for (const id of dead) {
-      runningElsewhere.delete(id);
-      const c = conv(id);
-      if (c.status !== "running") {
-        c.status = "error";
-        c.error = `turn died: ZeroClaw restarted at ${daemon_started_at} while it ran (no reply was stored)`;
-      }
-    }
-  } catch (e) {
-    console.error("broker: dead-turn check:", msg(e));
-  }
-}
 
 function forgetIfRecreated(s: GatewaySession) {
   const id = s.session_id;
@@ -278,6 +255,9 @@ function unauthorized() {
     ws.close(4001, "unauthorized");
   }
 }
+
+// Gateway timestamps carry nanoseconds; Date.parse wants at most milliseconds.
+const parseTime = (s: string) => Date.parse(s.replace(/(\.\d{3})\d+/, "$1"));
 
 // ---------- history ----------
 
