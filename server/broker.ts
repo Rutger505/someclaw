@@ -18,7 +18,7 @@ import {
 } from "./state";
 import { generateTitle, TITLE_PREFIX } from "./title";
 import { pollCronNow, startCronPoller, trackCron } from "./cron";
-import { fullUntil, onUsage, pollUsage, rateLimitReset, startUsagePoller, usage } from "./usage";
+import { frameReset, limitedUntil, noteFrameReset, onUsage, planResume, pollUsage, startUsagePoller, usage, type FrameReset, type LimitFrame } from "./usage";
 import { search } from "./search";
 import { previewText } from "../shared/attachments";
 import { keepSubagentEvent } from "../shared/subagent";
@@ -408,8 +408,11 @@ function onFrame(c: Conv, m: GatewayEvent) {
     // raw frame, so rate-limit/quota errors can be matched on later (journalctl --user -u someclaw | grep gateway-error)
     console.error(`broker: gateway-error ${c.id}: ${JSON.stringify(m)}`);
     const error = String(m.message ?? JSON.stringify(m));
+    const limited = /rate.?limit/i.test(`${m.code ?? ""} ${error}`);
+    const reset = limited ? frameReset(m as LimitFrame) : null;
+    if (reset) noteFrameReset(reset);
     finish(c, "error", error).then(() => {
-      if (/rate.?limit/i.test(`${m.code ?? ""} ${error}`)) scheduleResume(c.id);
+      if (limited) scheduleResume(c.id, reset);
     });
   }
 }
@@ -722,18 +725,19 @@ async function stalled(c: Conv) {
 }
 
 // ---------- auto-resume after rate limits ----------
-// ZeroClaw gives up on a 429 within seconds and drops the reset headers; the reset time comes from Anthropic's
-// usage endpoint (server/usage.ts). No reset from Anthropic: short fixed retry. Hard cap on attempts either way,
+// ZeroClaw gives up on a 429 within seconds. Reset time: the error frame's `reset_at` (zeroclaw-patches 0012), else
+// Anthropic's usage endpoint (server/usage.ts), else a short fixed retry. Hard cap on attempts either way,
 // we don't keep hammering on our own guesses. Waits survive restarts (state.resume).
 
 const RESUME_MARGIN_MS = 20_000; // after the reported reset (rounded to the minute: shown times stay hh:00)
-const FALLBACK_RETRY_MS = 5 * 60_000; // no reset time from Anthropic (short limit, or usage endpoint failed)
+const FALLBACK_RETRY_MS = 5 * 60_000; // no reset time (no frame reset_at; short limit, or usage endpoint failed)
 const MAX_RESUME_ATTEMPTS = 3;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const resumeTimers = new Map<string, Timer>();
 const resumeAttempts = new Map<string, number>();
 
-async function scheduleResume(id: string) {
+/** frame: reset from the 429 error frame, null when it had none (resumes from an older gateway, unknown). */
+async function scheduleResume(id: string, frame: FrameReset | null = null) {
   if (id in state.archived) return console.log(`broker: resume ${id}: archived, not resuming`);
   const attempt = (resumeAttempts.get(id) ?? 0) + 1;
   if (attempt > MAX_RESUME_ATTEMPTS) {
@@ -747,23 +751,12 @@ async function scheduleResume(id: string) {
     return;
   }
   resumeAttempts.set(id, attempt);
-  let at: number;
-  let reason: string;
-  let window: string | undefined;
-  try {
-    const reset = await rateLimitReset();
-    window = reset?.window;
-    if (reset) {
-      at = Math.max(Date.parse(reset.at), Date.now()) + RESUME_MARGIN_MS;
-      reason = `${reset.window} usage at 100%, resets ${reset.at}`;
-    } else {
-      at = Date.now() + FALLBACK_RETRY_MS;
-      reason = "no usage window full (short rate limit): retry in 5 min";
-    }
-  } catch (e) {
-    at = Date.now() + FALLBACK_RETRY_MS;
-    reason = `reset time unknown (${msg(e)}): retry in 5 min`;
-  }
+  const plan = await planResume(frame);
+  const { window } = plan;
+  const at = plan.reset !== null ? Math.max(plan.reset, Date.now()) + RESUME_MARGIN_MS : Date.now() + FALLBACK_RETRY_MS;
+  const reason = plan.reset !== null ? plan.reason : `${plan.reason}: retry in 5 min`;
+  if (plan.source === "fallback") console.warn(`broker: resume ${id}: no reset time (${plan.reason}), fixed retry`);
+  else console.log(`broker: resume ${id}: reset time from ${plan.source === "frame" ? "the gateway's 429 frame" : "the usage endpoint"}`);
   if (convs.get(id)?.status === "running" || id in state.archived) return; // new turn or archived meanwhile
   const queued = takeOutbox(id);
   state.resume[id] = { at: new Date(at).toISOString(), reason, attempt, max: MAX_RESUME_ATTEMPTS, ...(window && { window }), ...(queued.length && { queued }) };
@@ -812,13 +805,14 @@ function resumeNow(id: string) {
 /** Message while a usage window is full: held until it resets instead of failing (and costing an attempt) now.
  * Joins the conversation's wait when it has one. False: nothing is full, send it now. */
 function queueMessage(id: string, text: string) {
-  const reset = fullUntil();
-  if (!reset || Date.parse(reset.at) <= Date.now()) return false;
+  const reset = limitedUntil();
+  if (!reset) return false;
   const r = state.resume[id];
   if (r) (r.queued ??= []).push(text);
   else {
     const at = new Date(Date.parse(reset.at) + RESUME_MARGIN_MS).toISOString();
-    state.resume[id] = { at, reason: `${reset.window} usage at 100%, resets ${reset.at}: queued until then`, attempt: 0, max: MAX_RESUME_ATTEMPTS, window: reset.window, queued: [text], queuedOnly: true };
+    const why = reset.window ? `${reset.window} usage at 100%, resets ${reset.at}` : `rate limited until ${reset.at} (gateway 429)`;
+    state.resume[id] = { at, reason: `${why}: queued until then`, attempt: 0, max: MAX_RESUME_ATTEMPTS, ...(reset.window && { window: reset.window }), queued: [text], queuedOnly: true };
     if (!session(id)?.message_count) state.previews[id] ??= preview(text);
     armResume(id);
   }

@@ -1,6 +1,7 @@
-// When does the Anthropic rate limit reset? ZeroClaw drops the 429's reset headers, so ask the usage endpoint
-// Claude Code uses for /usage (same account), with Claude Code's OAuth token. Undocumented: on any failure the
-// broker falls back to a short fixed retry and shows why.
+// When does the Anthropic rate limit reset? First choice: the 429 error frame's `reset_at` (zeroclaw-patches 0012,
+// resolved from the reset headers / retry-after). Else ask the usage endpoint Claude Code uses for /usage (same
+// account), with Claude Code's OAuth token. Undocumented: on any failure the broker falls back to a short fixed
+// retry and shows why.
 // The token lives ~8 h and nothing refreshes it unless Claude Code runs, so we run `claude auth status`
 // (refreshes and rewrites the credentials file) instead of reimplementing Claude Code's OAuth flow.
 import { readFileSync } from "node:fs";
@@ -177,4 +178,52 @@ export async function rateLimitReset(): Promise<Reset | null> {
   const u = await pollUsage();
   if (u.error) throw new Error(u.error);
   return fullUntil(u);
+}
+
+// ---------- reset from the gateway's 429 frame (zeroclaw-patches 0012) ----------
+
+/** Rate-limit fields of a gateway error frame. */
+export type LimitFrame = { reset_at?: unknown; retry_after_secs?: unknown; rate_limit_window?: unknown };
+/** window: absent when the frame names none (short limit). */
+export type FrameReset = { at: string; window?: string };
+
+/** Reset from a 429 frame: `reset_at`, else now + `retry_after_secs`; null when neither is usable. */
+export function frameReset(m: LimitFrame, now = Date.now()): FrameReset | null {
+  const window = typeof m.rate_limit_window === "string" && m.rate_limit_window ? m.rate_limit_window : undefined;
+  let at = typeof m.reset_at === "string" ? Date.parse(m.reset_at) : NaN;
+  if (!Number.isFinite(at) && typeof m.retry_after_secs === "number" && m.retry_after_secs >= 0) at = now + m.retry_after_secs * 1000;
+  if (!Number.isFinite(at)) return null;
+  return { at: new Date(at).toISOString(), ...(window && { window }) };
+}
+
+let lastFrame: FrameReset | null = null;
+/** Latest 429 frame reset: the limit is account-wide, so it also queues messages of other conversations. */
+export function noteFrameReset(r: FrameReset) {
+  if (!lastFrame || r.at > lastFrame.at || Date.parse(lastFrame.at) <= Date.now()) lastFrame = r;
+}
+
+/** Until when new messages wait: the later of a full usage window and the last 429 frame's reset, if still ahead. */
+export function limitedUntil(now = Date.now()): FrameReset | null {
+  const full = fullUntil();
+  const frame = lastFrame && Date.parse(lastFrame.at) > now ? lastFrame : null;
+  if (!frame) return full && Date.parse(full.at) > now ? full : null;
+  return full && full.at > frame.at ? full : frame;
+}
+
+export type ResumePlan = { reset: number | null; reason: string; window?: string; source: "frame" | "usage" | "fallback" };
+
+/** When a rate-limited turn may resume: the frame's reset when present, else the usage endpoint (`poll`), else
+ * null (caller retries after a fixed delay). Never throws. */
+export async function planResume(frame: FrameReset | null, poll: () => Promise<Reset | null> = rateLimitReset): Promise<ResumePlan> {
+  if (frame) {
+    const reason = frame.window ? `${frame.window} rate limit, resets ${frame.at} (gateway 429)` : `rate limited, retry after ${frame.at} (gateway 429)`;
+    return { reset: Date.parse(frame.at), reason, ...(frame.window && { window: frame.window }), source: "frame" };
+  }
+  try {
+    const r = await poll();
+    if (r) return { reset: Date.parse(r.at), reason: `${r.window} usage at 100%, resets ${r.at}`, window: r.window, source: "usage" };
+    return { reset: null, reason: "no usage window full (short rate limit)", source: "fallback" };
+  } catch (e) {
+    return { reset: null, reason: `reset time unknown (${e instanceof Error ? e.message : String(e)})`, source: "fallback" };
+  }
 }
