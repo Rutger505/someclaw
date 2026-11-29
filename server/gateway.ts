@@ -3,7 +3,8 @@ export const GATEWAY = (process.env.ZEROCLAW_GATEWAY ?? "http://127.0.0.1:42617"
 export const AGENT = "rocky";
 
 export class GatewayError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  /** body: raw response body (may be JSON `{error}`). */
+  constructor(public status: number, message: string, public body = "") { super(message); }
 }
 
 /** Gateway not answering (restarting): connection refused/reset, or its 503 while it reloads. Worth a fast retry. */
@@ -17,8 +18,39 @@ export async function api<T>(token: string, path: string, init: RequestInit = {}
     signal: AbortSignal.timeout(15_000),
   });
   const body = await res.text();
-  if (!res.ok) throw new GatewayError(res.status, `${init.method ?? "GET"} ${path}: ${res.status} ${body.slice(0, 300)}`);
+  if (!res.ok) throw new GatewayError(res.status, `${init.method ?? "GET"} ${path}: ${res.status} ${body.slice(0, 300)}`, body);
   return (body ? JSON.parse(body) : null) as T;
+}
+
+/** Readable error for a failed truncate (zeroclaw-patches 0011): status + gateway error code stay in the text. */
+export function truncateError(status: number, body: string, keep: number, seen: number): string {
+  let code = body.trim();
+  try {
+    code = String((JSON.parse(body) as { error?: unknown }).error ?? code);
+  } catch {}
+  const tag = `(${status} ${code.slice(0, 200)})`;
+  if (status === 409 && code === "turn_running") return `a turn is running, stop it first ${tag}`;
+  if (status === 409 && code === "history_changed") return `history changed meanwhile (${seen} messages shown): reload and retry ${tag}`;
+  if (status === 400) return `bad reset point: keep ${keep} of ${seen} ${tag}`;
+  if (status === 404) return `session not found ${tag}`;
+  if (status === 501) return `the gateway's session backend can't truncate ${tag}`;
+  return `truncate failed ${tag}`;
+}
+
+/** Reset to here: keeps the first `keep` messages of session `id` (plain or gw_ id, the gateway resolves both).
+ * `seen`: history length the user saw, the gateway refuses (409 history_changed) when the transcript moved meanwhile.
+ * Returns how many messages were deleted. */
+export async function truncateSession(token: string, id: string, keep: number, seen: number): Promise<number> {
+  try {
+    const r = await api<{ kept: number; deleted?: number }>(token, `/api/sessions/${encodeURIComponent(id)}/truncate`, {
+      method: "POST",
+      body: JSON.stringify({ keep, expected_len: seen }),
+    });
+    return r?.deleted ?? seen - keep;
+  } catch (e) {
+    if (e instanceof GatewayError) throw new Error(truncateError(e.status, e.body, keep, seen));
+    throw e;
+  }
 }
 
 export async function tokenValid(token: string) {

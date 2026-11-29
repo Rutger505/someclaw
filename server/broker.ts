@@ -1,7 +1,7 @@
 // Broker: owns one gateway /ws/chat socket per active conversation, so turns and status survive tab switches,
 // reloads and closed browsers. Browsers talk to it over /someclaw/ws (shared/protocol.ts).
 import type { ServerWebSocket, WebSocketHandler } from "bun";
-import { AGENT, api, chatSocket, GatewayError, gatewayDown, tokenValid, type GatewaySession } from "./gateway";
+import { AGENT, api, chatSocket, GatewayError, gatewayDown, tokenValid, truncateSession, type GatewaySession } from "./gateway";
 import {
   appendTools,
   appendTurn,
@@ -16,7 +16,7 @@ import {
   writeInflight,
   type Inflight,
 } from "./state";
-import { clearDeadTurns, parseTime, truncateSession } from "./sessions";
+import { clearDeadTurns, parseTime } from "./sessions";
 import { generateTitle, TITLE_PREFIX } from "./title";
 import { pollCronNow, startCronPoller, trackCron } from "./cron";
 import { fullUntil, onUsage, pollUsage, rateLimitReset, startUsagePoller, usage } from "./usage";
@@ -1317,12 +1317,13 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       // Fresh gateway socket for the next turn: it seeds from the truncated transcript.
       dropUpstream(c, "reset");
       try {
-        const deleted = truncateSession(m.id, m.keep, m.seen);
+        const deleted = await truncateSession(ws.data.token, m.id, m.keep, m.seen);
         truncateTools(m.id, m.keep);
         truncateTurns(m.id, m.keep);
         delete state.unprocessed[m.id]; // their tool log entry (after the last reply) is gone too
         console.log(`broker: reset ${m.id} to ${m.keep} messages, ${deleted} deleted (${ws.data.ua})`);
       } catch (e) {
+        console.warn(`broker: reset ${m.id} to ${m.keep} of ${m.seen} failed: ${msg(e)}`);
         fail(`reset: ${msg(e)}`);
       }
       c.error = null;
