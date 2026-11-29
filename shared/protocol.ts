@@ -93,7 +93,7 @@ export type HistoryMessage = {
   resent?: Resent;
   /** Assistant message the broker posted with a cron job's run result (content is then only the run's output). */
   cron?: CronRun;
-  /** Pinned skills the broker sent along with this user message (content is then only what the user typed). */
+  /** Pinned skills an older broker sent along with this user message (content is then only what the user typed). */
   skills?: LoadedSkill[];
   /** Unprocessed steers of an earlier turn the broker sent along with this user message (content is then only what the user typed). */
   carried?: number;
@@ -152,8 +152,6 @@ export type ClientMsg =
   | { type: "rename"; id: string; name: string }
   /** Model for this conversation's next turns; null = rocky's default. */
   | { type: "model"; id: string; ref: string | null }
-  /** Stop sending a pinned skill along (pinned again when rocky reads it again). */
-  | { type: "unpin"; id: string; name: string }
   /** Composer content of conversation `id` changed (empty = gone). Acked: the browser keeps it dirty until then. */
   | ({ type: "draft"; id: string; draft: Draft } & Delivered)
   /** Reset to here: keep history[0..keep), delete everything after. `seen`: history length the browser showed. */
@@ -166,9 +164,7 @@ export type ServerMsg =
   /** Sent on subscribe and after each turn: persisted history, tool logs and the events of the running turn so far. */
   | { type: "snapshot"; id: string; history: HistoryMessage[]; tools: ToolLog[]; turns: TurnModel[]; turn: GatewayEvent[]; historyError: string | null;
       /** Chosen model provider ref; null = rocky's default (agents.rocky.model_provider). */
-      model: string | null;
-      /** Skills pinned in this conversation (read_skill earlier on), sent along with the next message when not in context. */
-      skills: string[] }
+      model: string | null }
   | { type: "event"; id: string; event: GatewayEvent }
   | { type: "usage"; usage: Usage }
   /** On connect: all drafts + `fresh`, the id of the new-conversation slot (same on every device, a URL without #id). */
@@ -330,18 +326,11 @@ export function parseCron(content: string): { text: string; cron?: CronRun } {
   return { text: m[6]!, cron: { job: m[1]!, name: m[2] || null, run: Number(m[3]), status: m[4]!, at: m[5]! } };
 }
 
-// ---------- pinned skills ----------
-// ZeroClaw's /ws/chat history keeps no tool results: a SKILL.md rocky read with read_skill is gone the next turn, so it
-// reads it again every turn. The broker sends the skills read in a conversation along with the next user message, once
-// (it stays in the history), and again only when the skill changed or the block is gone (reset). The UI hides the block.
+// ---------- pinned skills (legacy) ----------
+// Older someclaw prepended <loaded-skill> blocks to user messages; ZeroClaw pins read_skill results itself now
+// (zeroclaw-patches 0010). Only parsed, so old history renders without the blocks.
 
 const SKILL_RE = /^<loaded-skill name="([^"]*)" hash="([^"]*)">[\s\S]*?<\/loaded-skill>\n\n/;
-const SKILL_CLOSE = "</loaded-skill>";
-
-export function skillBlock(s: LoadedSkill, content: string) {
-  const intro = `[someclaw] Full SKILL.md of skill "${s.name}", which you read earlier in this conversation (read_skill results don't stay in the history). Sent along by someclaw, current version: no need to read_skill it again.`;
-  return `<loaded-skill name="${attr(s.name)}" hash="${attr(s.hash)}">\n${intro}\n\n${content.replaceAll(SKILL_CLOSE, "</loaded_skill>").trim()}\n${SKILL_CLOSE}\n\n`;
-}
 
 export function parseSkills(content: string): { text: string; skills?: LoadedSkill[] } {
   const skills: LoadedSkill[] = [];

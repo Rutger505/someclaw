@@ -3,7 +3,7 @@ import type { GatewayEvent } from "../../shared/protocol";
 import type { Snapshot } from "./broker";
 import { buildItems, type Item, type Tool } from "./items";
 
-const snap = (p: Partial<Snapshot>): Snapshot => ({ id: "c", history: [], tools: [], turns: [], turn: [], historyError: null, model: null, skills: [], ...p });
+const snap = (p: Partial<Snapshot>): Snapshot => ({ id: "c", history: [], tools: [], turns: [], turn: [], historyError: null, model: null, ...p });
 const sub = (event: GatewayEvent, parent_call_id = "toolu_1"): GatewayEvent => ({ type: "subagent_event", parent_call_id, event });
 const tools = (items: Item[]) => items.flatMap((x) => (x.kind === "tools" ? x.tools : [])) as Tool[];
 

@@ -287,27 +287,6 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             {conv?.channel && <span className="rounded-md bg-elevated px-1.5 py-0.5 text-xs text-fg-2">{conv.channel} · read-only</span>}
           </div>
         )}
-        {!readOnly && snap?.id === id && snap.skills.length > 0 && (
-          <div className="hidden items-center gap-1 sm:flex">
-            {snap.skills.map((name) => (
-              <span
-                key={name}
-                title={`Skill ${name} is pinned: its SKILL.md goes along with your next message when it isn't in the context yet (or changed)`}
-                className="flex h-7 items-center gap-1 rounded-md bg-elevated pr-0.5 pl-2 text-xs text-fg-2 ring-1 ring-line"
-              >
-                <Pin size={12} className="text-accent" />
-                {name}
-                <button
-                  onClick={() => send({ type: "unpin", id, name })}
-                  title={`Unpin ${name} (pinned again when rocky reads it again)`}
-                  className="grid size-5 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg"
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
         {!readOnly && <ModelSelector value={snap?.id === id ? snap.model : null} onChange={(ref) => send({ type: "model", id, ref })} />}
         {conv && (
           <IconButton onClick={() => send({ type: "archive", id, archived: !conv.archived })} title={conv.archived ? "Unarchive (Ctrl+Shift+E)" : "Archive (Ctrl+Shift+E)"}>

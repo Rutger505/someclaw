@@ -19,7 +19,6 @@ import {
 import { clearDeadTurns, parseTime, truncateSession } from "./sessions";
 import { generateTitle, TITLE_PREFIX } from "./title";
 import { pollCronNow, startCronPoller, trackCron } from "./cron";
-import { pinnedSkills, skillsPrompt, unpinSkill } from "./skills";
 import { fullUntil, onUsage, pollUsage, rateLimitReset, startUsagePoller, usage } from "./usage";
 import { search } from "./search";
 import { previewText } from "../shared/attachments";
@@ -245,7 +244,6 @@ function forgetIfRecreated(s: GatewaySession) {
     delete state.titled[id];
     delete state.channelTitles[id];
     delete state.previews[id];
-    delete state.unpinned[id];
     delete state.unprocessed[id];
   }
   state.created[id] = s.created_at;
@@ -308,7 +306,7 @@ async function snapshot(id: string): Promise<ServerMsg> {
   } catch (e) {
     historyError = msg(e);
   }
-  return { type: "snapshot", id, history: h, tools: readTools(id), turns: readTurns(id), turn: convs.get(id)?.turn ?? [], historyError, model: state.models[id] ?? null, skills: pinnedSkills(id) };
+  return { type: "snapshot", id, history: h, tools: readTools(id), turns: readTurns(id), turn: convs.get(id)?.turn ?? [], historyError, model: state.models[id] ?? null };
 }
 
 async function pushSnapshot(id: string) {
@@ -529,23 +527,6 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   }
 }
 
-/** Pinned skills not in the history yet (server/skills.ts). Never fails the turn: worst case nothing is sent along. */
-async function withSkills(id: string) {
-  try {
-    if (!pinnedSkills(id).length) return { prefix: "", sent: [] };
-    const h = await history(id).catch((e) => {
-      console.error(`broker: ${id}: history for pinned skills: ${msg(e)}, sending all along`);
-      return null;
-    });
-    const r = skillsPrompt(id, h);
-    if (r.sent.length) console.log(`broker: ${id}: sending pinned skills along: ${r.sent.map((s) => `${s.name}@${s.hash}`).join(", ")}`);
-    return r;
-  } catch (e) {
-    console.error(`broker: ${id}: pinned skills: ${msg(e)}`);
-    return { prefix: "", sent: [] };
-  }
-}
-
 /** `fork`: first turn of a conversation continuing a channel session; `context` is that session's transcript. */
 async function startTurn(c: Conv, text: string, fork?: { ref: ForkRef; context: string }) {
   c.status = "running";
@@ -559,11 +540,10 @@ async function startTurn(c: Conv, text: string, fork?: { ref: ForkRef; context: 
   c.attachTries = 0;
   if (!session(c.id)?.message_count) state.previews[c.id] ??= preview(text);
   save();
-  const { prefix, sent: skills } = await withSkills(c.id);
   const time = new Date(c.startedAt).toISOString(); // the gateway only stores the message at turn end
-  record(c, { type: "user", content: text, time, ...(fork && { fork: fork.ref }), ...(skills.length ? { skills } : {}) });
+  record(c, { type: "user", content: text, time, ...(fork && { fork: fork.ref }) });
   const carried = state.unprocessed[c.id] ?? [];
-  const sent = prefix + (carried.length ? steersBlock(carried) : "") + (fork ? forkPrompt(fork.ref, fork.context, text) : text);
+  const sent = (carried.length ? steersBlock(carried) : "") + (fork ? forkPrompt(fork.ref, fork.context, text) : text);
   c.rec = { id: c.id, text, sent, ...(fork && { fork: fork.ref }), startedAt: c.startedAt, time, events: [], resent: false };
   writeInflight(c.rec);
   broadcastList();
@@ -1361,16 +1341,6 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       // Idle: reopen now-ish (next turn). Running: the turn keeps its model, upstream() reopens before the next one.
       const c = convs.get(m.id);
       if (c?.up && c.status !== "running") dropUpstream(c, "model changed");
-      return pushSnapshot(m.id);
-    }
-
-    case "unpin": {
-      try {
-        unpinSkill(m.id, m.name, (await history(m.id)).length);
-        console.log(`broker: unpin skill ${m.name} in ${m.id} (${ws.data.ua})`);
-      } catch (e) {
-        return fail(`unpin: ${msg(e)}`);
-      }
       return pushSnapshot(m.id);
     }
 

@@ -6,7 +6,7 @@ import { onAway } from "./away";
 import { disconnectDrafts, remoteDraft, setDrafts } from "./drafts";
 
 /** stale: from the page-load cache (src/lib/cache.ts), the broker's fresh one hasn't arrived yet. */
-export type Snapshot = { stale?: true } & { id: string; history: HistoryMessage[]; tools: ToolLog[]; turns: TurnModel[]; turn: GatewayEvent[]; historyError: string | null; model: string | null; skills: string[] };
+export type Snapshot = { stale?: true } & { id: string; history: HistoryMessage[]; tools: ToolLog[]; turns: TurnModel[]; turn: GatewayEvent[]; historyError: string | null; model: string | null };
 export type Link = "connecting" | "open" | "closed";
 export type Search = { q: string; results: SearchResult[]; error: string | null; loading: boolean };
 
