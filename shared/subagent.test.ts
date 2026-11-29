@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import type { GatewayEvent } from "./protocol";
-import { resendPrompt } from "./protocol";
 import { keepSubagentEvent, SUBAGENT_MAX_OUTPUT, SUBAGENT_MAX_STEPS } from "./subagent";
 
 const parent: GatewayEvent = { type: "tool_call", id: "toolu_1", name: "spawn_subagent", args: { prompt: "x" } };
@@ -70,12 +69,4 @@ test("limit is per parent call", () => {
   for (let i = 0; i < SUBAGENT_MAX_STEPS; i++) frames.push(sub({ type: "tool_call", id: `c${i}`, name: "shell" }));
   const steps = feed(frames, [parent, other]);
   expect(keepSubagentEvent(sub({ type: "tool_call", id: "d", name: "shell" }, "toolu_2"), steps)).not.toBeNull();
-});
-
-test("resend after a restart lists subagent steps", () => {
-  const steps = feed([sub({ type: "tool_call", id: "c", name: "shell", args: { command: "ls" } }), sub({ type: "tool_result", id: "c", output: "a" })]);
-  const { content, steps: n } = resendPrompt("hi", steps, "now");
-  expect(n).toBe(1);
-  expect(content).toContain('Subagent (of toolu_1) tool call shell: {"command":"ls"}');
-  expect(content).toContain("Subagent result: a");
 });

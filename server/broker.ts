@@ -2,40 +2,25 @@
 // reloads and closed browsers. Browsers talk to it over /someclaw/ws (shared/protocol.ts).
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { AGENT, api, chatSocket, GatewayError, gatewayDown, tokenValid, truncateSession, type GatewaySession } from "./gateway";
-import {
-  appendTools,
-  appendTurn,
-  dropInflight,
-  readInflight,
-  readTools,
-  readTurns,
-  save,
-  state,
-  truncateTools,
-  truncateTurns,
-  writeInflight,
-  type Inflight,
-} from "./state";
+import { appendTools, appendTurn, readTools, readTurns, save, state, truncateTools, truncateTurns } from "./state";
 import { generateTitle, TITLE_PREFIX } from "./title";
 import { pollCronNow, startCronPoller, trackCron } from "./cron";
 import { frameReset, limitedUntil, noteFrameReset, onUsage, planResume, pollUsage, startUsagePoller, usage, type FrameReset, type LimitFrame } from "./usage";
 import { search } from "./search";
 import { previewText } from "../shared/attachments";
 import { keepSubagentEvent } from "../shared/subagent";
+import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
 import {
   RESUME_TEXT,
   forkPrompt,
   parseCron,
   parseFork,
   parseHandoff,
-  parseResent,
   parseSkills,
-  parseSteers,
-  resendPrompt,
-  steersBlock,
-  unprocessedSteers,
   plainText,
+  stripCutOff,
   stripDatePrefix,
+  stripSteers,
   type ClientMsg,
   type ForkRef,
   type ConvStatus,
@@ -73,18 +58,31 @@ type Conv = {
   lastFrameAt?: number;
   /** tool_call/approval_request frames still waiting for their result: silence is expected then. */
   pending?: number;
-  /** Running turn's record on disk (prompt + steps): reattach after a someclaw restart, resend after a ZeroClaw one. */
-  rec?: Inflight;
+  /** Bumped per turn: a recover() loop of an earlier turn stops. */
+  gen?: number;
   /** Gateway socket lost mid-turn: polling the gateway to see whether the turn survived (recover()). */
   recovering?: boolean;
   /** `attach` sent on a new gateway socket, waiting for `attached`. */
   attaching?: boolean;
   /** Frames of the gateway's replay still to come after `attached` (rebuilt silently, then one snapshot). */
   replay?: number;
-  /** Following a turn a gone gateway socket started: read-only (no steer, no answers), abort still works. */
+  /** Following a turn this socket didn't start (attach): ZeroClaw runs its queued steers server-side, not here. */
   attached?: boolean;
   /** Attach attempts this turn; gateway without attach (< 0.8.7-p5) or repeated failures: poll instead. */
   attachTries?: number;
+  /** Killed turn waiting for ZeroClaw to resume it (`attached` with `pending`): silence is expected. */
+  resumePending?: boolean;
+  /** Resume attempt followed and where its frames start in turn/tools: a reattach to the same attempt drops what's after. */
+  resumeMark?: { attempt: number; turn: number; tools: number };
+  /** Steers sent this turn, and how many ZeroClaw answered with `steer_queued` (the last ones: shared/resume.ts). */
+  steers: string[];
+  queuedCount: number;
+  /** Steers ZeroClaw runs as the next turns, in order: followed after this turn instead of going idle. */
+  queuedNext: string[];
+  /** Frames of the next (queued) turn that arrived while this one was finishing. */
+  early: GatewayEvent[];
+  /** Server-side queued turn: not listed as running yet until this time (waits for the session). */
+  expectUntil?: number;
 };
 
 
@@ -112,7 +110,7 @@ const viewed = (id: string) => [...clients].some((ws) => ws.data.sub === id);
 
 function conv(id: string): Conv {
   let c = convs.get(id);
-  if (!c) convs.set(id, (c = { id, status: "idle", error: null, turn: [], tools: [], titleError: null }));
+  if (!c) convs.set(id, (c = { id, status: "idle", error: null, turn: [], tools: [], titleError: null, steers: [], queuedCount: 0, queuedNext: [], early: [] }));
   return c;
 }
 
@@ -221,7 +219,6 @@ function forgetIfRecreated(s: GatewaySession) {
     delete state.titled[id];
     delete state.channelTitles[id];
     delete state.previews[id];
-    delete state.unprocessed[id];
   }
   state.created[id] = s.created_at;
   save();
@@ -270,11 +267,10 @@ async function history(id: string): Promise<HistoryMessage[]> {
       return cron ? { ...m, content: text, cron } : m;
     }
     if (m.role !== "user") return m;
-    const { text: unresent, resent } = parseResent(stripDatePrefix(m.content));
-    const { text: unskilled, skills } = parseSkills(unresent);
-    const { text: content, carried } = parseSteers(unskilled);
-    const { text, fork } = parseFork(content);
-    return { ...m, content: text, ...(fork && { fork }), ...(resent && { resent }), ...(skills && { skills }), ...(carried && { carried }) };
+    // old <cut-off-turn>/<unprocessed-steers> blocks: stripped
+    const { text: unskilled, skills } = parseSkills(stripCutOff(stripDatePrefix(m.content)));
+    const { text, fork } = parseFork(stripSteers(unskilled));
+    return { ...m, content: text, ...(fork && { fork }), ...(skills && { skills }) };
   });
 }
 
@@ -362,7 +358,8 @@ function closeWhenIdle(c: Conv) {
 }
 
 function onEvent(c: Conv, m: GatewayEvent) {
-  if (c.attaching && m.type === "attached") return onAttached(c, m);
+  // Reply to `attach`, or to a message for a turn this socket doesn't own (ZeroClaw steers it and follows it like attach).
+  if (m.type === "attached") return onAttached(c, m);
   // older gateway: "Unsupported message type"
   if (c.attaching && m.type === "error") return attachFailed(c, String(m.message ?? JSON.stringify(m)), true);
   if (!c.replay) return onFrame(c, m);
@@ -374,7 +371,16 @@ function onFrame(c: Conv, m: GatewayEvent) {
   if (m.type === "session_start" || m.type === "thinking") return;
   // Broadcast to every open gateway socket, persisted nowhere: only a hint that a run just finished.
   if (m.type === "cron_result") return pollCronNow();
-  if (c.status !== "running" || c.finishing) return console.warn(`broker: ${m.type} for idle ${c.id}, dropped`);
+  if (c.status !== "running" || c.finishing) {
+    // queued steer's turn starting on this socket while the last one finishes: replayed once it's set up
+    if (c.queuedNext.length) return void c.early.push(m);
+    return console.warn(`broker: ${m.type} for idle ${c.id}, dropped`);
+  }
+  if (c.resumePending) {
+    c.resumePending = false;
+    console.log(`broker: ${c.id}: resumed turn started`);
+  }
+  if (m.type === "steer_queued") return steerQueued(c);
   if (m.type === "chunk_reset") {
     c.turn = c.turn.filter((e) => e.type !== "chunk");
     return emit(c.id, m);
@@ -391,7 +397,6 @@ function onFrame(c: Conv, m: GatewayEvent) {
   record(c, m);
   if (STEP_TYPES.has(m.type)) {
     c.tools.push(m);
-    keepStep(c, m);
     if (m.type === "tool_result") trackCron(c.id, m);
   }
   if (m.type === "tool_call" || m.type === "approval_request") c.pending = (c.pending ?? 0) + 1;
@@ -399,6 +404,7 @@ function onFrame(c: Conv, m: GatewayEvent) {
   if (m.type === "done") {
     c.done = m;
     c.doneAt = Date.now();
+    if (m.resumed) console.log(`broker: ${c.id}: resumed turn done (attempt ${m.attempt})`);
     resumeAttempts.delete(c.id);
     finish(c, "idle");
   }
@@ -418,7 +424,24 @@ function onFrame(c: Conv, m: GatewayEvent) {
 }
 
 /** Gateway errors about one client frame mid-turn: the turn keeps running. */
-const NON_FATAL = new Set(["ASK_USER_NOT_PENDING", "INVALID_ASK_USER_RESPONSE"]);
+const NON_FATAL = new Set(["ASK_USER_NOT_PENDING", "INVALID_ASK_USER_RESPONSE", "STEERING_QUEUE_FULL", "ATTACHED_READ_ONLY", "EMPTY_CONTENT", "INVALID_JSON"]);
+
+/** ZeroClaw took a steer as the next turn (the running one is past its last drain): it runs it itself, on this socket
+ * after `done` if it started the turn, else server-side. Never sent again from here. */
+function steerQueued(c: Conv) {
+  c.queuedCount++;
+  const queued = queuedSteers(c.steers, c.queuedCount);
+  console.log(`broker: ${c.id}: steer queued by ZeroClaw as the next turn (${c.queuedCount} this turn)`);
+  // the last queuedCount steer events: shown as "next turn" instead of "steered"
+  let left = queued.length;
+  for (let i = c.turn.length - 1; i >= 0; i--) {
+    const e = c.turn[i]!;
+    if (e.type !== "user" || !e.steer) continue;
+    if (left-- > 0) e.next_turn = true;
+    else delete e.next_turn;
+  }
+  void pushSnapshot(c.id);
+}
 
 /** request_id of the running turn's ask_user question still waiting for an answer. */
 function openQuestion(c: Conv): string | null {
@@ -440,13 +463,16 @@ async function answer(c: Conv, requestId: string, text: string) {
 async function finish(c: Conv, status: ConvStatus, error: string | null = null, aborted = false) {
   if (c.status !== "running" || c.finishing) return;
   c.finishing = true;
-  c.recovering = false;
+  // Queued steers run without this socket when it only followed the turn (or is gone).
+  const follower = !!c.attached || !c.up;
+  c.queuedNext.push(...queuedSteers(c.steers, c.queuedCount));
+  c.steers = [];
+  c.queuedCount = 0;
+  c.recovering = c.resumePending = false;
   c.attaching = c.attached = false;
   c.replay = c.attachTries = 0;
-  const prompt = c.rec?.text;
-  const steers = c.turn.filter((e) => e.type === "user" && e.steer).map((e) => String(e.content ?? ""));
-  c.rec = undefined;
-  dropInflight(c.id);
+  c.resumeMark = c.expectUntil = undefined;
+  delete state.inflight[c.id];
   const failed = aborted || status === "error";
   const tools = c.tools;
   c.tools = [];
@@ -467,14 +493,6 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
     // before this turn's reply (aborts store one too: "[interrupted by user]"), else at the end
     const at = h?.at(-1)?.role === "assistant" ? h.length - 1 : (h?.length ?? 0);
     appendTools(c.id, { at, events: tools });
-  }
-  if (steers.length && !h) console.error(`broker: ${c.id}: no history, can't tell whether its ${steers.length} steer(s) were taken in`);
-  const lost = h ? unprocessedSteers(h, prompt, steers) : [];
-  if (lost.length) {
-    // after this turn's reply; sent along with the next message
-    console.log(`broker: ${c.id}: turn ended without taking in ${lost.length} steer(s), sending them along with the next message`);
-    appendTools(c.id, { at: h!.length, events: lost.map((content) => ({ type: "user", content, steer: true, unprocessed: true })) });
-    state.unprocessed[c.id] = [...(state.unprocessed[c.id] ?? []), ...lost];
   }
   if (done && h?.at(-1)?.role === "assistant") {
     // configured ref the turn started on; served ref/model differ on a fallback
@@ -497,9 +515,13 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   c.error = error;
   c.turn = [];
   save();
+  // right away: a message sent now must not start a turn of its own while ZeroClaw runs the queued one
+  const queued = c.queuedNext.length > 0;
+  if (queued) startQueued(c, follower);
   await refresh();
   await pushSnapshot(c.id);
   if (h && !failed) autoTitle(c, h);
+  if (queued) return;
   closeWhenIdle(c);
   // Next held-back message. Failed: the outbox waits for the user (a rate limit moves it into the wait instead).
   if (!failed) kick(c.id);
@@ -510,88 +532,129 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   }
 }
 
-/** `fork`: first turn of a conversation continuing a channel session; `context` is that session's transcript. */
-async function startTurn(c: Conv, text: string, fork?: { ref: ForkRef; context: string }) {
+/** Running-turn state for a new turn: prompt shown (the gateway stores it only at turn end) and kept in state.inflight. */
+function begin(c: Conv, text: string, extra: { fork?: ForkRef; next_turn?: true } = {}) {
+  c.gen = (c.gen ?? 0) + 1;
   c.status = "running";
   c.error = null;
   c.turn = [];
   c.tools = [];
   c.lastFrameAt = c.startedAt = Date.now();
-  c.doneAt = undefined;
+  c.done = c.doneAt = undefined;
   c.pending = 0;
-  c.attached = false;
+  c.attached = c.recovering = c.resumePending = false;
   c.attachTries = 0;
+  c.steers = [];
+  c.queuedCount = 0;
+  c.resumeMark = c.expectUntil = undefined;
+  const time = new Date(c.startedAt).toISOString();
+  state.inflight[c.id] = { text, ...(extra.fork && { fork: extra.fork }), startedAt: c.startedAt, time };
   if (!session(c.id)?.message_count) state.previews[c.id] ??= preview(text);
   save();
-  const time = new Date(c.startedAt).toISOString(); // the gateway only stores the message at turn end
-  record(c, { type: "user", content: text, time, ...(fork && { fork: fork.ref }) });
-  const carried = state.unprocessed[c.id] ?? [];
-  const sent = (carried.length ? steersBlock(carried) : "") + (fork ? forkPrompt(fork.ref, fork.context, text) : text);
-  c.rec = { id: c.id, text, sent, ...(fork && { fork: fork.ref }), startedAt: c.startedAt, time, events: [], resent: false };
-  writeInflight(c.rec);
+  record(c, { type: "user", content: text, time, ...extra });
   broadcastList();
+}
+
+/** `fork`: first turn of a conversation continuing a channel session; `context` is that session's transcript. */
+async function startTurn(c: Conv, text: string, fork?: { ref: ForkRef; context: string }) {
+  begin(c, text, fork && { fork: fork.ref });
+  const sent = fork ? forkPrompt(fork.ref, fork.context, text) : text;
   try {
     const up = await upstream(c);
     up.send(JSON.stringify({ type: "message", content: sent }));
-    if (carried.length) {
-      delete state.unprocessed[c.id];
-      save();
-    }
   } catch (e) {
     record(c, { type: "error", message: msg(e) });
     finish(c, "error", msg(e));
   }
 }
 
+/** Next steer ZeroClaw queued as its own turn (steerQueued): followed like any turn, nothing sent. Owner socket: its
+ * frames follow `done` on it. Else ZeroClaw runs it server-side once the session is free: found via recover(). */
+function startQueued(c: Conv, follower: boolean) {
+  const text = c.queuedNext.shift()!;
+  console.log(`broker: ${c.id}: following queued steer as the next turn (${follower ? "server-side" : "on this socket"}, ${c.queuedNext.length} more queued)`);
+  begin(c, text, { next_turn: true });
+  const early = c.early;
+  c.early = [];
+  if (follower) {
+    c.expectUntil = Date.now() + QUEUED_START_MS;
+    c.recovering = true;
+    void recover(c);
+  } else for (const m of early) onEvent(c, m);
+}
+
 // ---------- restarts mid-turn ----------
 // someclaw restart or lost gateway socket: the gateway keeps running the turn (a closed /ws/chat socket doesn't cancel
-// it). The broker opens a new socket and sends `attach` (zeroclaw-patches 0004): the gateway replays the turn's frames so
-// far and streams the rest. The turn is rebuilt from that replay (gateway is authoritative), then followed read-only.
-// Gateway without attach: poll until the turn ends, file the steps seen before (later ones lost). ZeroClaw restart:
-// the turn is gone, the gateway stored nothing of it: resent once with the steps it already ran (resendPrompt).
+// it). ZeroClaw restart: ZeroClaw resumes the killed turn itself (zeroclaw-patches 0013) and keeps the session
+// running. Either way the broker polls /api/sessions/running and sends `attach` on a new socket (zeroclaw-patches
+// 0004): the gateway replays the turn's frames so far and streams the rest; a turn still waiting to resume answers
+// `pending` and streams once it starts. Attached sockets steer and answer like the owner. Not running: the reply is
+// in the history, or the turn is lost. Gateway without attach: poll until the turn ends.
 
 const RECOVER_POLL_MS = 3_000; // gateway up, turn still running there: wait for it to end
 const RECOVER_GIVE_UP_MS = 30 * 60_000; // gateway unreachable this long: stop waiting
+const QUEUED_START_MS = 60_000; // server-side queued turn not running yet this long after the last one: lost
 const MAX_ATTACH_TRIES = 3;
 const STEP_TYPES = new Set(["tool_call", "tool_result", "plan", "subagent_event"]); // persisted with the turn (gateway history has none)
 
-function keepStep(c: Conv, e: GatewayEvent) {
-  if (!c.rec) return;
-  c.rec.events.push(e);
-  writeInflight(c.rec);
-}
-
 function detach(c: Conv, reason: string) {
-  if (c.recovering || !c.rec) {
-    if (!c.rec) finish(c, "error", reason);
-    return;
-  }
+  if (c.recovering) return;
   console.error(`broker: ${c.id}: ${reason}, recovering`);
   c.recovering = true;
   record(c, { type: "notice", message: `${reason}: checking whether the turn survived` });
-  recover(c);
+  void recover(c);
 }
 
 async function recover(c: Conv) {
-  const rec = c.rec!;
+  const gen = c.gen;
   const since = Date.now();
   let lastError = "";
-  while (c.recovering && c.rec === rec) {
+  const current = () => c.recovering && c.gen === gen && c.status === "running" && !c.finishing;
+  while (current()) {
     let wait = RECOVER_POLL_MS;
     try {
       if (!state.token) throw new Error("no gateway token");
-      const { daemon_started_at } = await api<{ daemon_started_at: string }>(state.token, "/api/status");
-      if (parseTime(daemon_started_at) > rec.startedAt) return await restarted(c, rec, daemon_started_at);
       const running = await api<{ sessions: { session_id: string }[] }>(state.token, "/api/sessions/running");
-      if (!running.sessions.some((s) => s.session_id === c.id)) return await reattached(c);
-      if ((c.attachTries ?? 0) < MAX_ATTACH_TRIES) return await attach(c);
+      if (!current()) return;
+      if (running.sessions.some((s) => s.session_id === c.id)) {
+        if ((c.attachTries ?? 0) < MAX_ATTACH_TRIES) return await attach(c);
+      } else if (await replied(c)) {
+        if (!current()) return;
+        c.recovering = false;
+        console.log(`broker: ${c.id}: turn ended on the gateway without us, reply in the history`);
+        return void finish(c, "idle");
+      } else if (Date.now() >= (c.expectUntil ?? 0)) return await lost(c);
     } catch (e) {
       if (msg(e) !== lastError) console.error(`broker: recover ${c.id}: ${(lastError = msg(e))}`);
-      if (Date.now() - since > RECOVER_GIVE_UP_MS) return finish(c, "error", `turn lost: gateway unreachable for 30 min (${lastError})`);
-      if (gatewayDown(e)) wait = DOWN_RETRY_MS; // restarting: resend as soon as it's back
+      if (Date.now() - since > RECOVER_GIVE_UP_MS) return void finish(c, "error", `turn lost: gateway unreachable for 30 min (${lastError})`);
+      if (gatewayDown(e)) wait = DOWN_RETRY_MS; // restarting: reattach as soon as it's back
     }
     await Bun.sleep(wait);
   }
+}
+
+/** The history ends in a reply newer than this turn's start. */
+async function replied(c: Conv) {
+  const last = (await history(c.id)).at(-1);
+  return last?.role === "assistant" && parseTime(last.created_at) >= (c.startedAt ?? 0);
+}
+
+/** Not running, no reply: killed and not resumed (ZeroClaw restarted), or aborted/failed elsewhere. */
+async function lost(c: Conv) {
+  c.recovering = false;
+  let restartedAt: string | null = null;
+  try {
+    const { daemon_started_at } = await api<{ daemon_started_at: string }>(state.token!, "/api/status");
+    if (parseTime(daemon_started_at) > (c.startedAt ?? 0)) restartedAt = daemon_started_at;
+  } catch (e) {
+    console.error(`broker: ${c.id}: status for a lost turn:`, msg(e));
+  }
+  const error = restartedAt
+    ? `turn lost in ZeroClaw restart (${restartedAt}, not resumable)`
+    : "turn ended without a reply while someclaw wasn't connected to it (aborted elsewhere or failed)";
+  console.error(`broker: ${c.id}: ${error}`);
+  record(c, { type: "error", message: error });
+  return finish(c, "error", error);
 }
 
 /** Follow the still-running turn on a new gateway socket: onAttached() takes the answer. */
@@ -621,77 +684,65 @@ function attachFailed(c: Conv, why: string, unsupported = false) {
 
 function onAttached(c: Conv, m: GatewayEvent) {
   c.attaching = false;
-  if (!m.running) return void reattached(c); // ended in between
+  if (c.status !== "running" || c.finishing) return console.warn(`broker: attached frame for idle ${c.id}, dropped`);
+  const kind = attachKind(m, c.resumeMark?.attempt);
+  if (kind === "ended") {
+    // ended in between (or never resumed): the history tells
+    c.recovering = true;
+    return void recover(c);
+  }
   c.recovering = false;
   c.attached = true;
-  const prompt = c.turn[0]?.type === "user" ? c.turn[0] : undefined;
-  c.turn = prompt ? [prompt] : [];
-  c.tools = [];
   c.pending = 0;
   c.lastFrameAt = Date.now();
-  if (c.rec) {
-    c.rec.events = [];
-    writeInflight(c.rec);
+  const attempt = Number(m.attempt) || 0;
+  if (kind === "fresh") {
+    // the replay has every step
+    const prompt = c.turn[0]?.type === "user" ? c.turn[0] : undefined;
+    c.turn = prompt ? [prompt] : [];
+    c.tools = [];
+  } else if (c.resumeMark?.attempt === attempt) {
+    // same resumed run again: its frames come again
+    c.turn.length = c.resumeMark.turn;
+    c.tools.length = c.resumeMark.tools;
+  } else {
+    // ZeroClaw resumed the killed turn: its steps so far stay (the replay only has the resumed run's)
+    const closed = interruptedCalls(c.tools);
+    const note: GatewayEvent = { type: "notice", message: `ZeroClaw restarted mid-turn and resumed it (attempt ${attempt})` };
+    for (const e of [...closed, note]) {
+      record(c, e);
+      c.tools.push(e);
+    }
+    c.resumeMark = { attempt, turn: c.turn.length, tools: c.tools.length };
   }
-  c.replay = Number(m.replayed) || 0;
-  console.log(`broker: ${c.id}: attached to running turn ${m.turn_id}, ${c.replay} frames replayed`);
-  if (!c.replay) replayed(c);
+  c.resumePending = kind === "pending";
+  c.replay = kind === "pending" ? 0 : Number(m.replayed) || 0;
+  console.log(`broker: ${c.id}: attached to running turn ${m.turn_id} (${kind}${attempt ? `, attempt ${attempt}` : ""}), ${c.replay} frames replayed`);
+  if (kind === "pending") {
+    c.turn.push({ type: "notice", message: `ZeroClaw restarted: turn resumes (attempt ${attempt}), waiting for it to start` });
+    void pushSnapshot(c.id);
+    broadcastList();
+  } else if (!c.replay) replayed(c);
 }
 
 function replayed(c: Conv) {
-  c.turn.push({ type: "notice", message: "reattached to the running turn: steps above replayed by the gateway, read-only until it ends (stop works)" });
+  c.turn.push({ type: "notice", message: "reattached to the running turn: steps above replayed by the gateway" });
   void pushSnapshot(c.id);
   broadcastList();
 }
 
-/** Gateway finished the turn without us: its reply is in the history (finish() reads it and files the steps). */
-async function reattached(c: Conv) {
-  c.recovering = false;
-  console.log(`broker: ${c.id}: turn ended on the gateway, reattached`);
-  const h = await history(c.id).catch(() => null);
-  const replied = h?.at(-1)?.role === "assistant" && parseTime(h.at(-1)!.created_at) >= (c.rec?.startedAt ?? 0);
-  if (replied) return finish(c, "idle");
-  finish(c, "error", "turn ended without a reply while someclaw wasn't connected to it (aborted elsewhere or failed)");
-}
-
-async function restarted(c: Conv, rec: Inflight, at: string) {
-  if (rec.resent) return finish(c, "error", `cut off by a ZeroClaw restart (${at}) again: resent once already, not again`);
-  c.recovering = false;
-  c.attaching = c.attached = false;
-  c.replay = 0;
-  const { content, steps } = resendPrompt(rec.sent, rec.events, at);
-  console.log(`broker: ${c.id}: ZeroClaw restarted at ${at} mid-turn, resending with ${steps} steps`);
-  rec.resent = true;
-  rec.startedAt = Date.now();
-  writeInflight(rec);
-  record(c, { type: "notice", message: `ZeroClaw restarted (${at}) and killed the turn: resent with the ${steps} steps it already ran` });
-  c.lastFrameAt = Date.now();
-  c.pending = 0;
-  c.done = undefined;
-  dropUpstream(c, "resend");
-  try {
-    const up = await upstream(c);
-    up.send(JSON.stringify({ type: "message", content }));
-  } catch (e) {
-    record(c, { type: "error", message: msg(e) });
-    finish(c, "error", `resend after restart: ${msg(e)}`);
-  }
-}
-
-/** Turns that were running when someclaw stopped. */
+/** Turns that were running when someclaw stopped: reattached (or their reply read) once the gateway answers. */
 function recoverInflight() {
-  for (const rec of readInflight()) {
-    const c = conv(rec.id);
+  for (const [id, r] of Object.entries(state.inflight)) {
+    const c = conv(id);
+    c.gen = 1;
     c.status = "running";
-    c.rec = rec;
-    c.startedAt = rec.startedAt;
+    c.startedAt = r.startedAt;
     c.lastFrameAt = Date.now();
-    c.tools = rec.events.filter((e) => STEP_TYPES.has(e.type));
-    c.turn = [{ type: "user", content: rec.text, ...(rec.time && { time: rec.time }), ...(rec.fork && { fork: rec.fork }) }, ...rec.events.map((e) => ({ ...e }))];
+    c.turn = [{ type: "user", content: r.text, time: r.time, ...(r.fork && { fork: r.fork }) }, { type: "notice", message: "someclaw restarted mid-turn: reattaching" }];
     c.recovering = true;
-    c.turn.push({ type: "notice", message: "someclaw restarted mid-turn: reattaching" });
-    console.log(`broker: ${rec.id}: was running when someclaw stopped (${rec.events.length} steps), recovering`);
-    recover(c);
+    console.log(`broker: ${id}: was running when someclaw stopped, reattaching`);
+    void recover(c);
   }
 }
 
@@ -707,7 +758,7 @@ const QUIET_FRAMES = new Set(["session_start", "connected", "connect"]);
 setInterval(() => {
   const now = Date.now();
   for (const c of convs.values())
-    if (c.status === "running" && !c.finishing && !c.recovering && !c.pending && now - (c.lastFrameAt ?? now) > SILENCE_MS) stalled(c);
+    if (c.status === "running" && !c.finishing && !c.recovering && !c.resumePending && !c.pending && now - (c.lastFrameAt ?? now) > SILENCE_MS) stalled(c);
 }, Math.min(15_000, SILENCE_MS / 2));
 
 async function stalled(c: Conv) {
@@ -1070,8 +1121,8 @@ async function sendText(id: string, raw: string, fail: Fail): Promise<string | u
     await startTurn(c, text);
     return "started a turn";
   }
-  if (c.recovering) return void fail("turn lost its gateway socket and is being recovered: wait for it, or stop it");
-  if (c.attached || c.replay) return void fail("reattached turn is read-only (ZeroClaw takes steering and answers only from the socket that started it): wait for it, or stop it");
+  // No socket while recovering: ZeroClaw's steer route reaches the turn (also one waiting to resume).
+  if (c.recovering) return steerRest(c, text, fail);
   // rocky is blocked on ask_user: a steer would only land after it times out
   const q = openQuestion(c);
   if (q) {
@@ -1084,15 +1135,34 @@ async function sendText(id: string, raw: string, fail: Fail): Promise<string | u
   }
   try {
     const up = await upstream(c);
-    const step = { type: "user", content: text, steer: true, time: new Date().toISOString() };
-    record(c, step);
-    keepStep(c, step);
+    record(c, { type: "user", content: text, steer: true, time: new Date().toISOString() });
+    c.steers.push(text);
     up.send(JSON.stringify({ type: "message", content: text }));
   } catch (e) {
     return void fail(`steer: ${msg(e)}`);
   }
   broadcastList();
   return "steered into the running turn";
+}
+
+/** POST /api/sessions/{id}/steer: steered, or queued by ZeroClaw as the next turn. */
+async function steerRest(c: Conv, text: string, fail: Fail): Promise<string | undefined> {
+  if (!state.token) return void fail("steer: no gateway token");
+  try {
+    const { outcome } = await api<{ outcome: string }>(state.token, `/api/sessions/${encodeURIComponent(c.id)}/steer`, { method: "POST", body: JSON.stringify({ content: text }) });
+    record(c, { type: "user", content: text, steer: true, time: new Date().toISOString() });
+    c.steers.push(text);
+    console.log(`broker: ${c.id}: steer via REST while recovering: ${outcome}`);
+    if (outcome === "queued") {
+      steerQueued(c);
+      return "queued by ZeroClaw as the next turn";
+    }
+    broadcastList();
+    return "steered into the running turn";
+  } catch (e) {
+    console.error(`broker: ${c.id}: steer via REST failed:`, msg(e));
+    return void fail(`steer: ${msg(e)}`);
+  }
 }
 
 // After the running turn, as its own turn (outbox): a steer would run in the same turn, whose tool context keeps growing.
@@ -1180,7 +1250,6 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
     case "answer": {
       const c = convs.get(m.id);
       if (!c || c.status !== "running") return fail("answer: no running turn");
-      if (c.attached) return fail("answer: reattached turn is read-only, the question can't be answered from here");
       if (openQuestion(c) !== m.request_id) return fail(`answer: question ${m.request_id} is not open (answered or timed out)`);
       if (!m.answer.trim()) return;
       try {
@@ -1294,7 +1363,6 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
         const deleted = await truncateSession(ws.data.token, m.id, m.keep, m.seen);
         truncateTools(m.id, m.keep);
         truncateTurns(m.id, m.keep);
-        delete state.unprocessed[m.id]; // their tool log entry (after the last reply) is gone too
         console.log(`broker: reset ${m.id} to ${m.keep} messages, ${deleted} deleted (${ws.data.ua})`);
       } catch (e) {
         console.warn(`broker: reset ${m.id} to ${m.keep} of ${m.seen} failed: ${msg(e)}`);

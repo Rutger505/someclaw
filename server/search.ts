@@ -7,10 +7,11 @@ import {
   assistantParts,
   parseCron,
   parseFork,
-  parseResent,
   parseResume,
   parseSkills,
+  stripCutOff,
   stripDatePrefix,
+  stripSteers,
   type SearchHit,
   type SearchResult,
 } from "../shared/protocol";
@@ -28,8 +29,8 @@ function open() {
 /** Message text as the UI shows it; null = not a message (tool call/result). */
 function visible(role: string, content: string): string | null {
   if (role === "user") {
-    let t = parseResent(stripDatePrefix(content)).text;
-    t = parseFork(parseSkills(t).text).text;
+    let t = parseSkills(stripCutOff(stripDatePrefix(content))).text;
+    t = parseFork(stripSteers(t)).text;
     t = parseResume(t).text;
     const { files, text } = splitAttachments(t);
     return [text, ...files.map((f) => f.name)].filter(Boolean).join(" ") || null;

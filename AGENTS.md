@@ -24,5 +24,5 @@ Custom ZeroClaw web UI, always agent `rocky`. Architecture, install, deploy inte
 ## Deploy
 - Commit, then `bin/deploy` (~3 s): pushes main, runs `someclaw-update.service` now, checks live checkout + service. The 1-min timer only catches pushes made elsewhere.
 - **UI-only** (`src/`, deps): no restart; open pages get the new version over SSE (`/someclaw/events`) and reload when idle.
-- **Server code** (`server.ts`, `server/`, `shared/`) or unit changes restart the service. Safe mid-turn, deploy right away (also from inside a turn): the gateway keeps running the turn and the broker reattaches (`attach`, zeroclaw-patches 0004; read-only until it ends). ZeroClaw restarts kill the turn: the broker resends it once with the steps it already ran.
+- **Server code** (`server.ts`, `server/`, `shared/`) or unit changes restart the service. Safe mid-turn, deploy right away (also from inside a turn): the gateway keeps running the turn and the broker reattaches (`attach`, zeroclaw-patches 0004; steering + answers work attached). ZeroClaw restarts: ZeroClaw resumes the turn itself (zeroclaw-patches 0013), the broker reattaches; never resend or forward steers from someclaw.
 - Logs: `journalctl --user -u someclaw`, `journalctl --user -u someclaw-update`. Revert = `git revert` + push.

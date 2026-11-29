@@ -574,19 +574,19 @@ function RowBody({ item, reset, onAnswer }: RowProps) {
       const { files, text } = splitAttachments(item.text);
       return (
         <div className="group ml-auto flex max-w-[85%] flex-col items-end gap-1">
-          {item.steer && !item.unprocessed && (
+          {item.steer && !item.unprocessed && !item.nextTurn && (
             <span className="flex items-center gap-1 text-xs text-accent">
               <CornerDownRight size={12} /> steered
             </span>
           )}
-          {item.unprocessed && (
-            <span className="flex items-center gap-1 text-xs text-muted" title="The turn ended before rocky took this steer in: it's sent along with your next message">
-              <CornerDownRight size={12} /> steer not processed: turn ended first
+          {item.nextTurn && (
+            <span className="flex items-center gap-1 text-xs text-muted" title="Sent after rocky's last step: ZeroClaw runs it as the next turn">
+              <CornerDownRight size={12} /> {item.steer ? "queued: runs as the next turn" : "steer, run as its own turn"}
             </span>
           )}
-          {!!item.carried && (
-            <span className="flex items-center gap-1 text-xs text-muted">
-              <CornerDownRight size={12} /> sent along: {item.carried} unprocessed {item.carried === 1 ? "steer" : "steers"}
+          {item.unprocessed && (
+            <span className="flex items-center gap-1 text-xs text-muted" title="Older someclaw: the turn ended before rocky took this steer in, so it went along with the next message">
+              <CornerDownRight size={12} /> steer not processed: turn ended first
             </span>
           )}
           {item.fork && (

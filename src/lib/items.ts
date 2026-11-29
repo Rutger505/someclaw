@@ -1,4 +1,4 @@
-import { assistantParts, parseHandoff, parseResume, toolResult, type CronRun, type ForkRef, type GatewayEvent, type Handoff, type LoadedSkill, type Resent, type TurnModel } from "../../shared/protocol";
+import { assistantParts, parseHandoff, parseResume, toolResult, type CronRun, type ForkRef, type GatewayEvent, type Handoff, type LoadedSkill, type TurnModel } from "../../shared/protocol";
 import type { Snapshot } from "./broker";
 
 /** Steps of a spawn_subagent call (subagent_event frames). ended: subagent_end seen; truncated: broker hit its limit. */
@@ -7,8 +7,9 @@ export type Tool = { id: string; name: string; args: unknown; output?: string; s
 export type PlanEntry = { content: string; activeForm?: string; status: string };
 export type Item =
   /** at: index in the persisted history (reset to here); absent for the running turn. */
-  /** unprocessed: steer the turn ended without taking in (sent along with the next message: carried = how many). */
-  | { kind: "user"; text: string; steer?: boolean; unprocessed?: boolean; carried?: number; fork?: ForkRef; resent?: Resent; skills?: LoadedSkill[]; handoff?: Handoff; at?: number; sent?: string }
+  /** nextTurn: steer ZeroClaw took as the next turn (past the running one's last step), or the prompt of that turn.
+   * unprocessed: steer an older broker found the turn never took in (old tool logs only). */
+  | { kind: "user"; text: string; steer?: boolean; nextTurn?: boolean; unprocessed?: boolean; fork?: ForkRef; skills?: LoadedSkill[]; handoff?: Handoff; at?: number; sent?: string }
   /** turn: model, tokens, duration, when known (turns finished in someclaw since this was added). */
   | { kind: "agent"; text: string; live?: boolean; at?: number; turn?: TurnModel; sent?: string }
   | { kind: "tools"; tools: Tool[]; live?: boolean }
@@ -30,7 +31,7 @@ function addEvent(items: Item[], e: GatewayEvent, live: boolean) {
       {
         const r = parseResume(String(e.content ?? ""));
         if (r.resume) items.push({ kind: "meta", text: RESUME_META });
-        if (r.text) items.push({ kind: "user", ...parseHandoff(r.text), steer: !!e.steer, ...(e.unprocessed ? { unprocessed: true } : {}), fork: e.fork as ForkRef | undefined, skills: e.skills as LoadedSkill[] | undefined, sent: typeof e.time === "string" ? e.time : undefined });
+        if (r.text) items.push({ kind: "user", ...parseHandoff(r.text), steer: !!e.steer, ...(e.next_turn ? { nextTurn: true } : {}), ...(e.unprocessed ? { unprocessed: true } : {}), fork: e.fork as ForkRef | undefined, skills: e.skills as LoadedSkill[] | undefined, sent: typeof e.time === "string" ? e.time : undefined });
       }
       break;
     case "chunk":
@@ -99,7 +100,7 @@ function addEvent(items: Item[], e: GatewayEvent, live: boolean) {
     case "aborted":
       items.push({ kind: "meta", text: "aborted", error: true });
       break;
-    case "notice": // broker: restart mid-turn, reattach/resend
+    case "notice": // broker: restart mid-turn, reattach/resume
       items.push({ kind: "meta", text: `↻ ${String(e.message ?? "")}` });
       break;
     default:
@@ -147,7 +148,7 @@ export function buildItems(s: Snapshot): Item[] {
     if (m.role === "user") {
       const r = parseResume(m.content);
       if (r.resume) items.push({ kind: "meta", text: RESUME_META });
-      if (r.text) items.push({ kind: "user", ...parseHandoff(r.text), fork: m.fork, resent: m.resent, skills: m.skills, carried: m.carried, at: i, sent: m.created_at });
+      if (r.text) items.push({ kind: "user", ...parseHandoff(r.text), fork: m.fork, skills: m.skills, at: i, sent: m.created_at });
     }
     else if (m.role === "assistant" && m.cron) items.push({ kind: "cron", text: m.content, cron: m.cron, at: i });
     else if (m.role === "assistant") {

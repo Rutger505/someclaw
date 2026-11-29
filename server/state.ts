@@ -1,11 +1,10 @@
 // someclaw's own state (the gateway has no archive/tool history). JSON files in SOMECLAW_STATE_DIR, written atomically.
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import type { Draft, ForkRef, GatewayEvent, Outbox, Resume, Scheduled, ToolLog, TurnModel } from "../shared/protocol";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import type { Draft, ForkRef, Outbox, Resume, Scheduled, ToolLog, TurnModel } from "../shared/protocol";
 
 const DIR = process.env.SOMECLAW_STATE_DIR ?? `${process.env.HOME}/.local/state/someclaw`;
 mkdirSync(`${DIR}/tools`, { recursive: true, mode: 0o700 });
 mkdirSync(`${DIR}/turns`, { recursive: true, mode: 0o700 });
-mkdirSync(`${DIR}/inflight`, { recursive: true, mode: 0o700 });
 
 function read<T>(file: string, fallback: T): T {
   try {
@@ -47,8 +46,8 @@ export type State = {
   cron: Record<string, CronTrack>;
   /** Composer drafts per conversation, shared by all browsers. Empty ones are deleted. */
   drafts: Record<string, Draft>;
-  /** Steers a turn ended without taking in (shared/protocol.ts unprocessedSteers): sent along with the next message. */
-  unprocessed: Record<string, string[]>;
+  /** Turns started here that are running: reattached after a someclaw restart. */
+  inflight: Record<string, Inflight>;
   /** Id of the new-conversation slot: one shared draft across devices, replaced once it gets its first message. */
   fresh: string;
 };
@@ -57,9 +56,9 @@ export type State = {
 export type CronTrack = { session: string; name: string | null; since: string; lastRun: number; goneSince?: string };
 
 const FILE = `${DIR}/state.json`;
-export const state: State = { archived: {}, seen: {}, titled: {}, channelTitles: {}, previews: {}, created: {}, resume: {}, outbox: {}, scheduled: {}, models: {}, cron: {}, unprocessed: {}, drafts: {}, fresh: crypto.randomUUID(), token: null, ...read(FILE, {}) };
+export const state: State = { archived: {}, seen: {}, titled: {}, channelTitles: {}, previews: {}, created: {}, resume: {}, outbox: {}, scheduled: {}, models: {}, cron: {}, inflight: {}, drafts: {}, fresh: crypto.randomUUID(), token: null, ...read(FILE, {}) };
 // Dropped features' keys in old state files.
-for (const k of ["queues", "paused", "unpinned"]) delete (state as Record<string, unknown>)[k];
+for (const k of ["queues", "paused", "unpinned", "unprocessed"]) delete (state as Record<string, unknown>)[k];
 
 let timer: Timer | undefined;
 export function save() {
@@ -99,28 +98,27 @@ export function truncateTurns(id: string, keep: number) {
   if (kept.length !== turns.length) write(turnFile(id), JSON.stringify(kept));
 }
 
-/** Running turn started here, written as its steps come in: survives a someclaw restart (reattach) and a ZeroClaw
- * restart (resend). Deleted when the turn finishes. */
+/** Running turn started here. Its steps come from the gateway (`attach` replays them), so only what the gateway
+ * doesn't have yet: the prompt as typed + send time (stored by the gateway only at turn end). Dropped on finish. */
 export type Inflight = {
-  id: string;
-  /** What the user typed (shown) and what went to the gateway (fork context included). */
+  /** What the user typed (fork context not included). */
   text: string;
-  sent: string;
   fork?: ForkRef;
-  /** ms epoch the gateway turn started (the resend's, once resent). */
+  /** ms epoch the gateway turn started. */
   startedAt: number;
-  /** ISO time the user sent the message (kept across resends; shown until the gateway stores it at turn end). */
-  time?: string;
-  /** tool_call, tool_result and steer messages so far. */
-  events: GatewayEvent[];
-  /** Already resent once after a restart: a second cut-off isn't resent. */
-  resent: boolean;
+  /** ISO time the user sent the message. */
+  time: string;
 };
-const inflightFile = (id: string) => `${DIR}/inflight/${encodeURIComponent(id)}.json`;
-export const readInflight = (): Inflight[] =>
-  readdirSync(`${DIR}/inflight`)
-    .filter((f) => f.endsWith(".json"))
-    .map((f) => read<Inflight | null>(`${DIR}/inflight/${f}`, null))
-    .filter((r): r is Inflight => !!r?.id);
-export const writeInflight = (r: Inflight) => write(inflightFile(r.id), JSON.stringify(r));
-export const dropInflight = (id: string) => rmSync(inflightFile(id), { force: true });
+
+// Older versions kept running turns (with every step) in inflight/: moved into state.inflight once.
+const OLD_INFLIGHT = `${DIR}/inflight`;
+if (existsSync(OLD_INFLIGHT)) {
+  for (const f of readdirSync(OLD_INFLIGHT).filter((f) => f.endsWith(".json"))) {
+    const r = read<{ id?: string; text?: string; fork?: ForkRef; startedAt?: number; time?: string } | null>(`${OLD_INFLIGHT}/${f}`, null);
+    if (!r?.id || typeof r.text !== "string" || !r.startedAt) continue;
+    state.inflight[r.id] = { text: r.text, ...(r.fork && { fork: r.fork }), startedAt: r.startedAt, time: r.time ?? new Date(r.startedAt).toISOString() };
+    console.log(`state: moved running turn ${r.id} from inflight/ into state.json`);
+  }
+  flush();
+  rmSync(OLD_INFLIGHT, { recursive: true, force: true });
+}

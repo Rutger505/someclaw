@@ -4,8 +4,8 @@ import type { Attachment } from "./attachments";
 // and status survive tab switches, reloads and closed browsers.
 
 /** Raw gateway /ws/chat event (chunk, chunk_reset, message, done, aborted, tool_call, tool_result, error, session_start,
- * ask_user, ...), plus `user` for a message the broker sent and `ask_user_answered` for an answer it passed on, so a
- * replayed turn shows them. */
+ * ask_user, ...), plus `user` for a message the broker sent (`steer`; `next_turn`: ZeroClaw runs it as its own turn),
+ * `ask_user_answered` for an answer it passed on and `notice` for its own remarks (restarts, reattach). */
 export type GatewayEvent = { type: string; [k: string]: unknown };
 
 /** waiting = rate-limited, the broker resumes the turn (or sends the queued messages) itself at `resume.at`. */
@@ -89,14 +89,10 @@ export type HistoryMessage = {
   created_at: string;
   /** User message that continued a channel session (content is then only what the user typed). */
   fork?: ForkRef;
-  /** Resent by the broker after a ZeroClaw restart cut its first try off (content is then only what the user typed). */
-  resent?: Resent;
   /** Assistant message the broker posted with a cron job's run result (content is then only the run's output). */
   cron?: CronRun;
   /** Pinned skills an older broker sent along with this user message (content is then only what the user typed). */
   skills?: LoadedSkill[];
-  /** Unprocessed steers of an earlier turn the broker sent along with this user message (content is then only what the user typed). */
-  carried?: number;
 };
 
 /** A skill's SKILL.md as sent along; hash: of its content, so a changed skill is sent again. */
@@ -104,9 +100,6 @@ export type LoadedSkill = { name: string; hash: string };
 
 /** A run of a cron job created in this conversation (server/cron.ts). */
 export type CronRun = { job: string; name: string | null; run: number; status: string; at: string };
-
-/** steps: tool calls of the cut-off try passed along as context; restarted: ZeroClaw's new start time. */
-export type Resent = { steps: number; restarted: string };
 
 /** Tool events of a finished turn, shown before history[at] (its assistant reply). Gateway /ws/chat history has no tools. */
 export type ToolLog = { at: number; events: GatewayEvent[] };
@@ -263,49 +256,16 @@ export function plainText(m: HistoryMessage, tools = true): string | null {
   return m.content;
 }
 
-// ---------- resend after a ZeroClaw restart ----------
-// A restart kills the running turn and the gateway stores nothing of it (not even the prompt). The broker resends the
-// prompt once, with the steps the cut-off try already ran, so it continues instead of redoing them. The UI hides the block.
+// ---------- legacy blocks ----------
+// Older someclaw resent a turn cut off by a ZeroClaw restart (<cut-off-turn>) and carried steers a turn never took in to
+// the next message (<unprocessed-steers>). ZeroClaw resumes killed turns and delivers steers itself now
+// (zeroclaw-patches 0013). Only stripped, so old history renders without the blocks.
 
-const CUT_RE = /^<cut-off-turn steps="(\d+)" restarted="([^"]*)">[\s\S]*?<\/cut-off-turn>\n\n/;
-const CUT_CLOSE = "</cut-off-turn>";
-const RESEND_MAX_ARG = 1_500;
-const RESEND_MAX_OUTPUT = 2_000;
-const RESEND_MAX_CHARS = 40_000;
+const CUT_RE = /^<cut-off-turn steps="\d+" restarted="[^"]*">[\s\S]*?<\/cut-off-turn>\n\n/;
+const STEERS_RE = /^<unprocessed-steers count="\d+">[\s\S]*?<\/unprocessed-steers>\n\n/;
 
-export function resendPrompt(sent: string, events: GatewayEvent[], restarted: string): { content: string; steps: number } {
-  const lines: string[] = [];
-  let steps = 0;
-  for (const e of events) {
-    if (e.type === "tool_call") {
-      steps++;
-      const args = typeof e.args === "string" ? e.args : JSON.stringify(e.args ?? {});
-      lines.push(`Tool call ${String(e.name ?? "?")}: ${clip(args, RESEND_MAX_ARG)}`);
-    } else if (e.type === "tool_result") lines.push(`Result: ${clip(String(e.output ?? "").trim(), RESEND_MAX_OUTPUT)}`);
-    else if (e.type === "user") lines.push(`User, mid-turn: ${String(e.content ?? "")}`);
-    else if (e.type === "subagent_event") {
-      const s = e.event as GatewayEvent;
-      if (s.type === "tool_call") lines.push(`Subagent (of ${String(e.parent_call_id)}) tool call ${String(s.name ?? "?")}: ${clip(typeof s.args === "string" ? s.args : JSON.stringify(s.args ?? {}), RESEND_MAX_ARG)}`);
-      else if (s.type === "tool_result") lines.push(`Subagent result: ${clip(String(s.output ?? "").trim(), RESEND_MAX_OUTPUT)}`);
-    }
-  }
-  // oldest dropped first
-  let kept = lines;
-  let chars = lines.reduce((n, l) => n + l.length + 1, 0);
-  while (kept.length && chars > RESEND_MAX_CHARS) chars -= kept.shift()!.length + 1;
-  const dropped = lines.length - kept.length;
-  const intro = steps
-    ? `[someclaw] Your previous try at the message below was cut off: ZeroClaw restarted (${restarted}) while it ran, and nothing of it was stored. These steps already ran (outputs shortened). Don't redo them blindly: check what's done if unsure, then continue and finish the reply. A tool call without a result was cut off mid-run: check whether it took effect.`
-    : `[someclaw] Your previous try at the message below was cut off: ZeroClaw restarted (${restarted}) before it ran any tool. Answer it now.`;
-  const body = [intro, ...(dropped ? [`[${dropped} earlier lines omitted]`] : []), ...kept].join("\n\n").replaceAll(CUT_CLOSE, "");
-  return { content: `<cut-off-turn steps="${steps}" restarted="${restarted}">\n${body}\n${CUT_CLOSE}\n\n${sent}`, steps };
-}
-
-export function parseResent(content: string): { text: string; resent?: Resent } {
-  const m = CUT_RE.exec(content);
-  if (!m) return { text: content };
-  return { text: content.slice(m[0].length), resent: { steps: Number(m[1]), restarted: m[2]! } };
-}
+export const stripCutOff = (content: string) => content.replace(CUT_RE, "");
+export const stripSteers = (content: string) => content.replace(STEERS_RE, "");
 
 // ---------- cron results ----------
 // The gateway delivers cron output only to channels (WhatsApp, ...), never back to a /ws/chat conversation. The broker
@@ -340,39 +300,6 @@ export function parseSkills(content: string): { text: string; skills?: LoadedSki
     text = text.slice(m[0].length);
   }
   return skills.length ? { text, skills } : { text };
-}
-
-// ---------- unprocessed steers ----------
-// The gateway folds a steer into the running turn only at its next step: a turn stopped (Esc) or ended before then
-// drops it, and it never reaches the history. The broker shows those as unprocessed and sends them along with the
-// next user message, as if each had been its own message. The UI hides the block.
-
-const STEERS_RE = /^<unprocessed-steers count="(\d+)">[\s\S]*?<\/unprocessed-steers>\n\n/;
-const STEERS_CLOSE = "</unprocessed-steers>";
-
-/** Steers of a finished turn missing from its part of the history (after the turn's prompt), in order. */
-export function unprocessedSteers(h: HistoryMessage[], prompt: string | undefined, steers: string[]): string[] {
-  const p = prompt?.trim();
-  const start = p ? h.findLastIndex((m) => m.role === "user" && m.content.includes(p)) : -1;
-  const users = h.slice(start + 1).filter((m) => m.role === "user").map((m) => m.content);
-  return steers.filter((s) => {
-    const i = users.findIndex((u) => u.includes(s.trim()));
-    if (i < 0) return true;
-    users.splice(i, 1);
-    return false;
-  });
-}
-
-export function steersBlock(steers: string[]) {
-  const intro = `[someclaw] ${steers.length === 1 ? "Message" : "Messages"} the user sent while your previous turn ran, which you never saw: that turn ended (usually stopped by the user) before taking ${steers.length === 1 ? "it" : "them"} in. Treat ${steers.length === 1 ? "it" : "them"} like earlier messages of this conversation; the message after this block is the current one.`;
-  const body = steers.map((s, i) => `Message ${i + 1}:\n${s.replaceAll(STEERS_CLOSE, "</unprocessed_steers>")}`).join("\n\n");
-  return `<unprocessed-steers count="${steers.length}">\n${intro}\n\n${body}\n${STEERS_CLOSE}\n\n`;
-}
-
-export function parseSteers(content: string): { text: string; carried?: number } {
-  const m = STEERS_RE.exec(content);
-  if (!m) return { text: content };
-  return { text: content.slice(m[0].length), carried: Number(m[1]) };
 }
 
 // ---------- handoffs ----------
