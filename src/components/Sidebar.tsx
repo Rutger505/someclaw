@@ -1,7 +1,7 @@
-import { Archive, ArchiveRestore, CalendarClock, ChevronRight, ListOrdered, CircleAlert, Clock, ExternalLink, Keyboard, Loader, MessageCircle, Plus, Search as SearchIcon, X } from "lucide-react";
+import { Archive, ArchiveRestore, CalendarClock, ChevronRight, ListOrdered, CircleAlert, Clock, ExternalLink, Keyboard, ListTodo, Loader, MessageCircle, Plus, Search as SearchIcon, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useReducer, useRef, useState } from "react";
 import type { Conversation, SearchHit, Usage } from "../../shared/protocol";
-import { DASHBOARD_URL } from "../App";
+import { DASHBOARD_URL, TODOS } from "../App";
 import type { Link, Search } from "../lib/broker";
 import { until, when } from "../lib/time";
 
@@ -84,9 +84,11 @@ type Props = {
   onNew: () => void;
   onArchive: (id: string, archived: boolean) => void;
   onHelp: () => void;
+  todosOpen: boolean;
+  onTodos: () => void;
 };
 
-export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage, found, onSearch, onJump, list, listError, link, openId, onOpen, onNew, onArchive, onHelp }, ref) {
+export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage, found, onSearch, onJump, list, listError, link, openId, onOpen, onNew, onArchive, onHelp, todosOpen, onTodos }, ref) {
   const [showArchived, setShowArchived] = useState(false);
   const [q, setQ] = useState("");
   const box = useRef<HTMLInputElement>(null);
@@ -120,6 +122,17 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
           <Plus size={16} />
           <span>New conversation</span>
           <Kbd className="ml-auto opacity-0 transition-opacity group-hover:opacity-100">Ctrl O</Kbd>
+        </a>
+        <a
+          href={`#${TODOS}`}
+          onClick={inApp(onTodos)}
+          className={`relative mt-1 flex h-9 w-full items-center gap-2 rounded-md px-3 text-sm transition-colors ${
+            todosOpen ? "bg-elevated text-fg" : "text-fg-2 hover:bg-elevated/60 hover:text-fg"
+          }`}
+        >
+          {todosOpen && <span className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-accent" />}
+          <ListTodo size={16} />
+          <span>Todos</span>
         </a>
       </div>
 

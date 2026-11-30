@@ -1,0 +1,48 @@
+import { expect, test } from "bun:test";
+import { groupIssues } from "./todos";
+
+const hit = (repo: string, number: number, updatedAt: string, extra: Record<string, unknown> = {}) => ({
+  repository: { name: repo.split("/")[1], nameWithOwner: repo },
+  number,
+  title: `t${number}`,
+  url: `https://github.com/${repo}/issues/${number}`,
+  updatedAt,
+  labels: [],
+  assignees: [],
+  ...extra,
+});
+
+test("groupIssues: repos by newest issue, issues newest first", () => {
+  const t = groupIssues([
+    hit("Rutger505/a", 1, "2026-11-01T00:00:00Z"),
+    hit("Rutger505-Org/b", 7, "2026-11-20T00:00:00Z"),
+    hit("Rutger505/a", 2, "2026-11-25T00:00:00Z"),
+    hit("Rutger505-Org/b", 3, "2026-11-10T00:00:00Z"),
+    hit("Rutger505/c", 9, "2026-10-01T00:00:00Z"),
+  ], 300, new Date("2026-11-30T12:00:00Z"));
+  expect(t.at).toBe("2026-11-30T12:00:00.000Z");
+  expect(t.total).toBe(5);
+  expect(t.truncated).toBe(false);
+  expect(t.repos.map((r) => r.repo)).toEqual(["Rutger505/a", "Rutger505-Org/b", "Rutger505/c"]);
+  expect(t.repos[0]!.issues.map((i) => i.number)).toEqual([2, 1]);
+  expect(t.repos[0]!.updatedAt).toBe("2026-11-25T00:00:00Z");
+  expect(t.repos[1]!.issues.map((i) => i.number)).toEqual([7, 3]);
+});
+
+test("groupIssues: labels, assignees, bad colors dropped", () => {
+  const t = groupIssues([
+    hit("Rutger505/a", 1, "2026-11-01T00:00:00Z", {
+      labels: [{ name: "bug", color: "D73A4A", id: "x" }, { name: "weird", color: "red" }],
+      assignees: [{ login: "Rutger505" }, {}],
+    }),
+  ]);
+  expect(t.repos[0]!.issues[0]!.labels).toEqual([{ name: "bug", color: "d73a4a" }, { name: "weird", color: "" }]);
+  expect(t.repos[0]!.issues[0]!.assignees).toEqual(["Rutger505"]);
+});
+
+test("groupIssues: limit hit, empty, bad shape", () => {
+  expect(groupIssues([hit("R/a", 1, "x"), hit("R/a", 2, "y")], 2).truncated).toBe(true);
+  expect(groupIssues([]).repos).toEqual([]);
+  expect(() => groupIssues({ message: "nope" })).toThrow("expected an array");
+  expect(() => groupIssues([{ number: 1 }])).toThrow("nameWithOwner");
+});

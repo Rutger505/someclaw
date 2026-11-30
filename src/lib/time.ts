@@ -31,3 +31,19 @@ export function stamp(d: Date, now = new Date()) {
   const year = d.getFullYear() === now.getFullYear() ? undefined : "numeric";
   return `${d.toLocaleDateString(undefined, { day: "numeric", month: "short", year })} ${time}`;
 }
+
+/** Relative past time: "just now", "5m ago", "3h ago", "4d ago", "3w ago", else "14 Nov" (+ year when not this year). */
+export function ago(iso: string, now = new Date()) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  const m = Math.floor((now.getTime() - d.getTime()) / 60_000);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const days = Math.floor(h / 24);
+  if (days < 7) return `${days}d ago`;
+  if (days < 35) return `${Math.floor(days / 7)}w ago`;
+  const year = d.getFullYear() === now.getFullYear() ? undefined : "numeric";
+  return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year });
+}

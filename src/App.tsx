@@ -8,6 +8,7 @@ import { COMPOSER_KEYS, KEYMAP, useShortcuts } from "./lib/shortcuts";
 import { Chat, type ChatHandle } from "./components/Chat";
 import { Kbd, Sidebar, type SidebarHandle } from "./components/Sidebar";
 import { ReloadBanner } from "./components/ReloadBanner";
+import { Todos } from "./components/Todos";
 
 export const DASHBOARD_URL = "https://zeroclaw.homelab.rutgerpronk.com";
 
@@ -33,11 +34,15 @@ export function App() {
 const wideQuery = matchMedia("(min-width: 768px)");
 
 const hashId = () => decodeURIComponent(location.hash.slice(1)) || null;
+/** #todos: the Todos view instead of a conversation (session ids are UUIDs, never this). */
+export const TODOS = "todos";
 
 function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [route, setRoute] = useState(hashId);
   const [freshId, setFreshId] = useState(() => localStorage.getItem("fresh") ?? "");
-  const openId = route ?? freshId;
+  const todos = route === TODOS;
+  // Todos open: the broker stays on the new-conversation slot (no conversation highlighted).
+  const openId = (todos ? null : route) ?? freshId;
   const { list, listError, snap, link, errors, dismissError, send, deliver, usage, found, search, fresh } = useBroker(openId, onUnauthorized);
   useEffect(() => setFreshId(fresh), [fresh]);
   /** Search hit to scroll to once that conversation's history is in; n: a repeat click scrolls again. */
@@ -59,7 +64,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
 
   useVersionReload(draftEmpty);
 
-  /** null: the new-conversation slot. */
+  /** null: the new-conversation slot; TODOS: the Todos view. */
   const open = (id: string | null) => {
     setRoute(id);
     if (!wideQuery.matches) setSidebar(false);
@@ -77,8 +82,8 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
     if (wideQuery.matches) localStorage.setItem("sidebar", sidebar ? "1" : "0");
   }, [sidebar]);
   useEffect(() => {
-    document.title = conv ? `${conv.name ?? "someclaw"} · someclaw` : "someclaw";
-  }, [conv?.name]);
+    document.title = todos ? "Todos · someclaw" : conv ? `${conv.name ?? "someclaw"} · someclaw` : "someclaw";
+  }, [conv?.name, todos]);
 
   useShortcuts((action, e) => {
     // The list the user sees: archived ones only when open.
@@ -150,11 +155,16 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
             onNew={() => open(null)}
             onArchive={(id, archived) => send({ type: "archive", id, archived })}
             onHelp={() => setHelp(true)}
+            todosOpen={todos}
+            onTodos={() => open(TODOS)}
           />
         </div>
       )}
       <div className="flex h-full min-w-0 flex-1 flex-col">
         <ReloadBanner busy={!!list?.some((c) => c.status === "running")} />
+        {todos ? (
+          <Todos onToggleSidebar={() => setSidebar((x) => !x)} />
+        ) : (
         <Chat
           ref={chat}
           id={openId}
@@ -170,6 +180,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
           // overlay sidebar (narrow screens) covers the composer the files went into
           onDropped={() => !wideQuery.matches && setSidebar(false)}
         />
+        )}
       </div>
 
       {errors.length > 0 && (
