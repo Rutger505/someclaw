@@ -737,10 +737,10 @@ function TurnInfo({ t }: { t: TurnModel }) {
     (t.subInput !== undefined || t.subOutput !== undefined) && `Of which subagents: ${(t.subInput ?? 0).toLocaleString()} in · ${(t.subOutput ?? 0).toLocaleString()} out`,
     t.ms !== undefined && `Turn took ${dur(t.ms)} (send to done)`,
   ].filter(Boolean).join("\n");
-  return <span className="min-w-0 truncate px-1.5 font-mono text-[11px] text-faint" title={title}>{parts.join(" · ")}</span>;
+  return <span className="shrink-0 whitespace-nowrap px-1.5 font-mono text-[11px] text-faint" title={title}>{parts.join(" · ")}</span>;
 }
 
-/** Under a message, on hover (always on touch): copy its full text, reset the conversation to it (asks first), send time, turn info. */
+/** Under a message, on hover (always on touch): copy its full text, reset the conversation to it (asks first), send time, turn info. One line, scrolls sideways when too wide (phone). */
 function Actions({ text, reset, turn, sent }: { text: string; reset?: Reset; turn?: TurnModel; sent?: string }) {
   const [copied, setCopied] = useState<"ok" | string | null>(null);
   const [confirm, setConfirm] = useState(false);
@@ -772,7 +772,7 @@ function Actions({ text, reset, turn, sent }: { text: string; reset?: Reset; tur
       </div>
     );
   return (
-    <div className={`-mx-1.5 mt-0.5 flex items-center gap-0.5 transition-opacity ${copied ? "" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100"}`}>
+    <div className={`-mx-1.5 mt-0.5 flex items-center gap-0.5 overflow-x-auto overscroll-x-contain whitespace-nowrap [scrollbar-width:none] *:shrink-0 transition-opacity ${copied ? "" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100"}`}>
       <button onClick={copy} className={quiet} title="Copy message">
         {copied === "ok" ? <Check size={14} className="text-ok" /> : <Copy size={14} />}
       </button>
