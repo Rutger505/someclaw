@@ -412,7 +412,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 }
               }}
               placeholder={readOnly ? "Continue in a new someclaw conversation…" : asking ? "Answer rocky…" : running ? "Steer rocky…" : queues ? "Queue a message for rocky…" : "Message rocky…"}
-              className="max-h-64 min-h-12 overflow-y-auto px-4 pt-3.5 pb-1"
+              className="max-h-[10.4rem] min-h-12 overflow-y-auto px-4 pt-3.5 pb-1 sm:max-h-64"
             />
             <div className="flex items-center gap-2 px-3 pb-2.5">
               {/* Phones: short status only; the keyboard hints squeezed into a narrow multi-line column next to the buttons. */}
