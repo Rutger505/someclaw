@@ -1,7 +1,7 @@
 // Sidebar issues: open issues across Rutger's repos via `gh search issues` (gh runs authenticated as the service user;
 // PRs are excluded by default). Cached in memory for a minute; ?refresh=1 skips the cache. One issue + comments for a
 // conversation's context: /someclaw/todos/issue (not cached). Titles and bodies are never logged.
-import type { IssueDetail, Todo, TodoRepo, Todos } from "../shared/todos";
+import type { IssueDetail, Todo, TodoLabel, TodoRepo, Todos } from "../shared/todos";
 import { tokenValid } from "./gateway";
 
 const OWNERS = ["Rutger505", "Rutger505-Org"];
@@ -12,6 +12,13 @@ const TTL_MS = 60_000;
 export class GhError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
+
+const labels = (raw: unknown): TodoLabel[] =>
+  (Array.isArray(raw) ? raw : []).map((l: any) => ({
+    name: String(l?.name ?? ""),
+    color: /^[0-9a-f]{6}$/i.test(l?.color ?? "") ? l.color.toLowerCase() : "",
+  })).filter((l) => l.name);
+const logins = (raw: unknown): string[] => (Array.isArray(raw) ? raw : []).map((a: any) => String(a?.login ?? "")).filter(Boolean);
 
 /** gh's JSON (array of search hits) grouped per repo; throws on an unexpected shape. */
 export function groupIssues(raw: unknown, limit = LIMIT, at = new Date()): Todos {
@@ -25,11 +32,8 @@ export function groupIssues(raw: unknown, limit = LIMIT, at = new Date()): Todos
       title: String(r.title ?? ""),
       url: String(r.url ?? ""),
       updatedAt: String(r.updatedAt ?? ""),
-      labels: (Array.isArray(r.labels) ? r.labels : []).map((l: any) => ({
-        name: String(l?.name ?? ""),
-        color: /^[0-9a-f]{6}$/i.test(l?.color ?? "") ? l.color.toLowerCase() : "",
-      })),
-      assignees: (Array.isArray(r.assignees) ? r.assignees : []).map((a: any) => String(a?.login ?? "")).filter(Boolean),
+      labels: labels(r.labels),
+      assignees: logins(r.assignees),
     };
     let list = byRepo.get(repo);
     if (!list) byRepo.set(repo, (list = []));
@@ -124,7 +128,8 @@ export function parseIssue(raw: any, repo: string): IssueDetail {
     title: String(raw.title ?? ""),
     url: String(raw.url ?? ""),
     state: String(raw.state ?? ""),
-    labels: (Array.isArray(raw.labels) ? raw.labels : []).map((l: any) => String(l?.name ?? "")).filter(Boolean),
+    labels: labels(raw.labels),
+    assignees: logins(raw.assignees),
     author: login(raw.author),
     createdAt: String(raw.createdAt ?? ""),
     body: String(raw.body ?? ""),
@@ -147,7 +152,7 @@ export async function issue(req: Request): Promise<Response> {
   }
   const what = `gh issue view ${repo}#${number}`;
   try {
-    const { out, ms } = await gh(["issue", "view", String(number), "-R", repo, "--json", "number,title,url,state,labels,author,body,comments,createdAt"], what);
+    const { out, ms } = await gh(["issue", "view", String(number), "-R", repo, "--json", "number,title,url,state,labels,assignees,author,body,comments,createdAt"], what);
     let detail: IssueDetail;
     try {
       detail = parseIssue(JSON.parse(out), repo);

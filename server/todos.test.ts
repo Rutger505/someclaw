@@ -50,11 +50,13 @@ test("groupIssues: limit hit, empty, bad shape", () => {
 test("parseIssue: normalizes gh issue view JSON", () => {
   const d = parseIssue({
     number: 3, title: "T", url: "u", state: "OPEN", createdAt: "2026-11-01T00:00:00Z", body: null,
-    labels: [{ name: "bug", color: "x" }, {}], author: { login: "Rutger505", name: "Rutger" },
+    labels: [{ name: "bug", color: "x" }, { name: "ui", color: "A1B2C3" }, {}], assignees: [{ login: "Rutger505" }, {}],
+    author: { login: "Rutger505", name: "Rutger" },
     comments: [{ author: { login: "x" }, createdAt: "c", body: "b", id: "1" }, { author: null }],
   }, "Rutger505/a");
   expect(d).toEqual({
-    repo: "Rutger505/a", number: 3, title: "T", url: "u", state: "OPEN", labels: ["bug"], author: "Rutger505",
+    repo: "Rutger505/a", number: 3, title: "T", url: "u", state: "OPEN",
+    labels: [{ name: "bug", color: "" }, { name: "ui", color: "a1b2c3" }], assignees: ["Rutger505"], author: "Rutger505",
     createdAt: "2026-11-01T00:00:00Z", body: "", comments: [{ author: "x", createdAt: "c", body: "b" }, { author: "ghost", createdAt: "", body: "" }],
   });
   expect(() => parseIssue({ message: "nope" }, "R/a")).toThrow("expected an issue");

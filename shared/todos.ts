@@ -1,3 +1,5 @@
+import { splitAttachments, withAttachments } from "./attachments";
+
 // GET /someclaw/todos: open GitHub issues across Rutger's repos (server/todos.ts), grouped per repo, shown in the sidebar.
 export type TodoLabel = { name: string; /** hex without '#', from GitHub */ color: string };
 
@@ -33,7 +35,8 @@ export type IssueDetail = {
   url: string;
   /** OPEN / CLOSED (MERGED for a PR number) as gh reports it. */
   state: string;
-  labels: string[];
+  labels: TodoLabel[];
+  assignees: string[];
   author: string;
   createdAt: string;
   body: string;
@@ -48,7 +51,7 @@ export function issueContext(i: IssueDetail): string {
   const lines = [
     `GitHub issue ${i.repo}#${i.number}: ${i.title}`,
     i.url,
-    `State: ${i.state.toLowerCase()} · Labels: ${i.labels.length ? i.labels.join(", ") : "none"} · Author: @${i.author} · Opened ${utc(i.createdAt)}`,
+    `State: ${i.state.toLowerCase()} · Labels: ${i.labels.length ? i.labels.map((l) => l.name).join(", ") : "none"} · Author: @${i.author} · Opened ${utc(i.createdAt)}`,
     "",
     i.body.trim() || "(no description)",
   ];
@@ -59,5 +62,48 @@ export function issueContext(i: IssueDetail): string {
   return lines.join("\n");
 }
 
-/** First message of a conversation started from an issue. */
-export const withIssue = (i: IssueDetail, text: string) => (text.trim() ? `${issueContext(i)}\n\n---\n\n${text.trim()}` : issueContext(i));
+// ---------- issue block ----------
+// A conversation started from an issue sends issueContext() wrapped in <issue …>…</issue> before what Rutger typed (after
+// the attachment marker lines, which always lead), so the model reads it all while the UI strips the block and shows a
+// "repo#n title" chip.
+
+/** The issue a user message carries (attributes of its <issue> block) + the markdown sent along. */
+export type IssueMark = { repo: string; number: number; title: string; url: string; context: string };
+
+const attr = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const unattr = (s: string) => s.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+const issueUrl = (repo: string, number: number) => `https://github.com/${repo}/issues/${number}`;
+
+const ISSUE_RE = /^<issue repo="([^"]*)" number="(\d+)" title="([^"]*)">\n([\s\S]*?)\n<\/issue>(?:\n\n|\n?$)/;
+
+/** First message's text of a conversation started from an issue: the <issue> block, then what was typed. */
+export function withIssue(i: IssueDetail, text: string): string {
+  // A literal </issue> line in the body would end the block early.
+  const context = issueContext(i).replace(/<\/issue>/g, "<\\/issue>");
+  const block = `<issue repo="${attr(i.repo)}" number="${i.number}" title="${attr(i.title)}">\n${context}\n</issue>`;
+  return text.trim() ? `${block}\n\n${text.trim()}` : block;
+}
+
+/** Leading <issue> block → its issue + the rest of the message; no block: the text as is. */
+export function parseIssueBlock(content: string): { text: string; issue?: IssueMark } {
+  const m = ISSUE_RE.exec(content);
+  if (!m) return { text: content };
+  const repo = unattr(m[1]!);
+  const number = Number(m[2]);
+  return { text: content.slice(m[0].length), issue: { repo, number, title: unattr(m[3]!), url: issueUrl(repo, number), context: m[4]!.replace(/<\\\/issue>/g, "</issue>") } };
+}
+
+/** parseIssueBlock on a whole user message: the block sits after its leading attachment markers, which stay. */
+export function parseIssueMessage(content: string): { text: string; issue?: IssueMark } {
+  const { files, text } = splitAttachments(content);
+  const { text: rest, issue } = parseIssueBlock(text);
+  return issue ? { text: withAttachments(rest, files), issue } : { text: content };
+}
+
+/** User message for previews, titles and search: the block becomes one "repo#n title" line. */
+export function issueSummary(content: string): string {
+  const { files, text } = splitAttachments(content);
+  const { text: rest, issue } = parseIssueBlock(text);
+  if (!issue) return content;
+  return withAttachments([`${issue.repo}#${issue.number} ${issue.title}`, rest].filter((x) => x.trim()).join("\n"), files);
+}

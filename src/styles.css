@@ -35,6 +35,8 @@
   --color-warn: #ffaa00;
   --color-err: #ff4466;
   --color-info: #0080ff;
+  /* GitHub closed issue */
+  --color-done: #a371f7;
 
   --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono Variable", ui-monospace, monospace;

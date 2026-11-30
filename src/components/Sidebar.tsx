@@ -180,7 +180,6 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
             <Row key={c.id} c={c} n={i < 9 ? i + 1 : null} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />
           ))}
         </div>
-        <Issues todos={todos} open={issueOpen} onIssue={onIssue} />
         {archived.length > 0 && (
           <>
             <button
@@ -200,6 +199,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
             )}
           </>
         )}
+        <Issues todos={todos} open={issueOpen} onIssue={onIssue} />
         </>
         )}
       </div>

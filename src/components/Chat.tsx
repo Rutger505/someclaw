@@ -1,4 +1,4 @@
-import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, CircleDot, ExternalLink, Loader, CircleHelp, Clock, Copy, ListOrdered, Pencil, Send, Upload, CornerDownRight, GitBranch, ImagePlus, Info, ListPlus, MessageCircle, PanelLeft, Paperclip, Pin, RotateCcw, Square, Terminal, X } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, CircleHelp, Clock, Copy, ListOrdered, Pencil, Send, Upload, CornerDownRight, GitBranch, ImagePlus, Info, ListPlus, MessageCircle, PanelLeft, Paperclip, Pin, RotateCcw, Square, Terminal, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { previewText, splitAttachments, withAttachments, type Attachment } from "../../shared/attachments";
 import type { ClientMsg, Conversation, Outbox, Resume, Scheduled, TitleRun, TurnModel, Usage } from "../../shared/protocol";
@@ -14,7 +14,8 @@ import { clipboardFiles, Editor, type EditorHandle } from "./Editor";
 import { AttachmentChip } from "./Attachments";
 import { editDraft, editDraftElsewhere, getDraft, onDraft } from "../lib/drafts";
 import type { IssueState } from "../lib/todos";
-import { withIssue, type IssueRef } from "../../shared/todos";
+import { issueSummary, withIssue, type IssueRef } from "../../shared/todos";
+import { IssueChip, IssueDetails, IssueView } from "./Issue";
 
 /** stop: stops the running turn; its outbox (messages after it) goes back into the composer. */
 export type ChatHandle = { focus: () => void; rename: () => void; stop: () => void };
@@ -299,7 +300,11 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
           {conv?.titleError && <Banner label="Auto-title failed" text={conv.titleError} />}
           {snap?.historyError && <Banner label="History failed to load" text={snap.historyError} />}
           {!snap && <p className="text-sm text-muted">Loading…</p>}
-          {snap && !items.length && !conv?.resume?.queued?.length && !conv?.outbox && !conv?.scheduled.length && <Empty />}
+          {issue ? (
+            <IssueView issue={issue.ref} state={issue} onRemove={onIssueRemove} />
+          ) : (
+            snap && !items.length && !conv?.resume?.queued?.length && !conv?.outbox && !conv?.scheduled.length && <Empty />
+          )}
           {items.map((item, i) => (
             <Row
               key={i}
@@ -369,7 +374,6 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
           submit();
         }}
       >
-          {issue && <IssueCard issue={issue} onRemove={onIssueRemove} />}
           <div className={`rounded-2xl border bg-surface shadow-lg shadow-black/20 transition-colors focus-within:border-accent-dim ${dragging ? "border-accent" : "border-line-strong"}`}>
             {files.length > 0 && (
               <div className="flex flex-wrap gap-1.5 px-3 pt-3">
@@ -527,59 +531,68 @@ function Row({ anchor, ...props }: RowProps & { anchor?: number }) {
   );
 }
 
+/** A user message; its issue chip (conversation started from an issue) expands the issue full width below. */
+function UserRow({ item, reset }: { item: Extract<Item, { kind: "user" }>; reset?: Reset }) {
+  const [issueOpen, setIssueOpen] = useState(false);
+  const { files, text } = splitAttachments(item.text);
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="group ml-auto flex max-w-[85%] flex-col items-end gap-1">
+        {item.steer && !item.unprocessed && !item.nextTurn && (
+          <span className="flex items-center gap-1 text-xs text-accent">
+            <CornerDownRight size={12} /> steered
+          </span>
+        )}
+        {item.nextTurn && (
+          <span className="flex items-center gap-1 text-xs text-muted" title="Sent after rocky's last step: ZeroClaw runs it as the next turn">
+            <CornerDownRight size={12} /> {item.steer ? "queued: runs as the next turn" : "steer, run as its own turn"}
+          </span>
+        )}
+        {item.unprocessed && (
+          <span className="flex items-center gap-1 text-xs text-muted" title="Older someclaw: the turn ended before rocky took this steer in, so it went along with the next message">
+            <CornerDownRight size={12} /> steer not processed: turn ended first
+          </span>
+        )}
+        {item.fork && (
+          <a href={`#${encodeURIComponent(item.fork.id)}`} className="flex items-center gap-1 text-xs text-accent hover:underline">
+            <GitBranch size={12} /> continued from {item.fork.channel} · {item.fork.messages} messages as context
+          </a>
+        )}
+        {item.cronJob && (
+          <span className="flex items-center gap-1 text-xs text-accent" title={`cron job ${item.cronJob.job}: run appended by ZeroClaw`}>
+            <Clock size={12} /> cron{item.cronJob.name ? ` · ${item.cronJob.name}` : ` · ${item.cronJob.job}`}
+          </span>
+        )}
+        {item.handoff && (
+          <span className="flex items-center gap-1 text-xs text-accent" title={`<handoff from="${item.handoff.from}" host="${item.handoff.host}">`}>
+            <Terminal size={12} /> from {item.handoff.from === "claude-code" ? "Claude Code" : item.handoff.from} @ {item.handoff.host}
+          </span>
+        )}
+        {item.skills && item.skills.length > 0 && (
+          <span className="flex items-center gap-1 text-xs text-muted" title={item.skills.map((s) => `${s.name} (${s.hash})`).join(", ")}>
+            <Pin size={12} /> sent along: {item.skills.map((s) => s.name).join(", ")}
+          </span>
+        )}
+        {item.issue && <IssueChip mark={item.issue} open={issueOpen} onToggle={() => setIssueOpen((x) => !x)} />}
+        {files.length > 0 && (
+          <div className="flex flex-wrap justify-end gap-1.5">
+            {files.map((f) => (
+              <AttachmentChip key={f.path} name={f.name} image={f.image} path={f.path} />
+            ))}
+          </div>
+        )}
+        {text && <div className="max-w-full rounded-2xl rounded-br-md bg-elevated px-4 py-2.5 whitespace-pre-wrap wrap-anywhere ring-1 ring-line">{text}</div>}
+        <Actions text={item.text} reset={reset} sent={item.sent} />
+      </div>
+      {issueOpen && item.issue && <IssueDetails mark={item.issue} />}
+    </div>
+  );
+}
+
 function RowBody({ item, reset, onAnswer }: RowProps) {
   switch (item.kind) {
-    case "user": {
-      const { files, text } = splitAttachments(item.text);
-      return (
-        <div className="group ml-auto flex max-w-[85%] flex-col items-end gap-1">
-          {item.steer && !item.unprocessed && !item.nextTurn && (
-            <span className="flex items-center gap-1 text-xs text-accent">
-              <CornerDownRight size={12} /> steered
-            </span>
-          )}
-          {item.nextTurn && (
-            <span className="flex items-center gap-1 text-xs text-muted" title="Sent after rocky's last step: ZeroClaw runs it as the next turn">
-              <CornerDownRight size={12} /> {item.steer ? "queued: runs as the next turn" : "steer, run as its own turn"}
-            </span>
-          )}
-          {item.unprocessed && (
-            <span className="flex items-center gap-1 text-xs text-muted" title="Older someclaw: the turn ended before rocky took this steer in, so it went along with the next message">
-              <CornerDownRight size={12} /> steer not processed: turn ended first
-            </span>
-          )}
-          {item.fork && (
-            <a href={`#${encodeURIComponent(item.fork.id)}`} className="flex items-center gap-1 text-xs text-accent hover:underline">
-              <GitBranch size={12} /> continued from {item.fork.channel} · {item.fork.messages} messages as context
-            </a>
-          )}
-          {item.cronJob && (
-            <span className="flex items-center gap-1 text-xs text-accent" title={`cron job ${item.cronJob.job}: run appended by ZeroClaw`}>
-              <Clock size={12} /> cron{item.cronJob.name ? ` · ${item.cronJob.name}` : ` · ${item.cronJob.job}`}
-            </span>
-          )}
-          {item.handoff && (
-            <span className="flex items-center gap-1 text-xs text-accent" title={`<handoff from="${item.handoff.from}" host="${item.handoff.host}">`}>
-              <Terminal size={12} /> from {item.handoff.from === "claude-code" ? "Claude Code" : item.handoff.from} @ {item.handoff.host}
-            </span>
-          )}
-          {item.skills && item.skills.length > 0 && (
-            <span className="flex items-center gap-1 text-xs text-muted" title={item.skills.map((s) => `${s.name} (${s.hash})`).join(", ")}>
-              <Pin size={12} /> sent along: {item.skills.map((s) => s.name).join(", ")}
-            </span>
-          )}
-          {files.length > 0 && (
-            <div className="flex flex-wrap justify-end gap-1.5">
-              {files.map((f) => (
-                <AttachmentChip key={f.path} name={f.name} image={f.image} path={f.path} />
-              ))}
-            </div>
-          )}
-          {text && <div className="max-w-full rounded-2xl rounded-br-md bg-elevated px-4 py-2.5 whitespace-pre-wrap wrap-anywhere ring-1 ring-line">{text}</div>}
-          <Actions text={item.text} reset={reset} sent={item.sent} />
-        </div>
-      );
-    }
+    case "user":
+      return <UserRow item={item} reset={reset} />;
     case "agent":
       return (
         <div className="group max-w-full">
@@ -905,7 +918,7 @@ function HeldBubble({ label, text, tone, onEdit }: { label: React.ReactNode; tex
     <div className="group ml-auto flex max-w-[85%] flex-col items-end gap-1">
       <span className={`flex items-center gap-1 text-xs ${tone === "info" ? "text-info" : "text-muted"}`}>{label}</span>
       <div className={`max-w-full rounded-2xl rounded-br-md border border-dashed px-4 py-2.5 whitespace-pre-wrap wrap-anywhere text-fg-2 ${tone === "info" ? "border-info/40 bg-info/[0.06]" : "border-line-strong bg-elevated/40"}`}>
-        {previewText(text)}
+        {previewText(issueSummary(text))}
       </div>
       <button
         onClick={onEdit}
@@ -982,43 +995,6 @@ function Empty() {
       </span>
       <p className="text-lg font-medium">What's up?</p>
       <p className="text-sm text-muted">New conversation with rocky</p>
-    </div>
-  );
-}
-
-/** The issue a new conversation starts from: loading / ready / the fetch error (sending waits until it's loaded). */
-function IssueCard({ issue, onRemove }: { issue: IssueState & { ref: IssueRef }; onRemove: () => void }) {
-  const { ref, detail, error, loading, retry } = issue;
-  return (
-    <div className={`mb-2 flex items-start gap-2 rounded-xl border bg-surface px-3 py-2 text-sm ${error ? "border-err/30" : "border-line-strong"}`}>
-      <CircleDot size={15} className={`mt-0.5 shrink-0 ${error ? "text-err" : "text-ok"}`} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
-          <span className="shrink-0 font-mono text-xs text-muted">{ref.repo}#{ref.number}</span>
-          <span className="min-w-0 truncate text-fg" title={ref.title}>{ref.title}</span>
-        </div>
-        {error ? (
-          <p className="mt-0.5 font-mono text-xs break-words text-err">
-            {error.message}{" "}
-            <button type="button" onClick={retry} className="underline hover:text-fg">retry</button>
-          </p>
-        ) : (
-          <p className="text-xs text-faint">
-            {detail
-              ? `goes before your first message: body + ${detail.comments.length} comment${detail.comments.length === 1 ? "" : "s"}`
-              : loading
-                ? "loading issue + comments…"
-                : ""}
-          </p>
-        )}
-      </div>
-      {loading && <Loader size={14} className="mt-0.5 shrink-0 animate-spin text-muted" />}
-      <a href={ref.url} target="_blank" rel="noreferrer" title="Open on GitHub" className="grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-elevated hover:text-fg">
-        <ExternalLink size={14} />
-      </a>
-      <button type="button" onClick={onRemove} title="Remove issue" className="grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-elevated hover:text-fg">
-        <X size={14} />
-      </button>
     </div>
   );
 }

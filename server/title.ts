@@ -3,6 +3,7 @@
 import { api, chatSocket } from "./gateway";
 import { doneUsage } from "../shared/frames";
 import { plainText, stripDatePrefix, type GatewayEvent, type HistoryMessage, type TitleRun } from "../shared/protocol";
+import { issueSummary } from "../shared/todos";
 
 export const TITLE_PREFIX = "someclaw-title-";
 const TITLE_AGENT = process.env.SOMECLAW_TITLE_AGENT ?? "titler";
@@ -44,7 +45,7 @@ export async function generateTitle(token: string, id: string, history: HistoryM
       ? "Write a title for what this chat is currently about (latest messages below): 2-6 words, same language as the user, no quotes, no trailing punctuation. Reply with only the title."
       : "Write a title for this chat: 2-6 words, same language as the user, no quotes, no trailing punctuation. Reply with only the title.",
     "",
-    ...picked.map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${(m.role === "user" ? stripDatePrefix(m.content) : m.content).slice(0, max)}`),
+    ...picked.map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${(m.role === "user" ? issueSummary(stripDatePrefix(m.content)) : m.content).slice(0, max)}`),
   ].join("\n");
   const session = TITLE_PREFIX + id;
   const started = Date.now();

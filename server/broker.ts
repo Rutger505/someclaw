@@ -7,6 +7,7 @@ import { generateTitle, TITLE_PREFIX } from "./title";
 import { frameReset, limitedUntil, noteFrameReset, onUsage, planResume, pollUsage, startUsagePoller, usage, type FrameReset, type LimitFrame } from "./usage";
 import { search } from "./search";
 import { previewText } from "../shared/attachments";
+import { issueSummary } from "../shared/todos";
 import { keepSubagentEvent } from "../shared/subagent";
 import { doneUsage, errorText, grownIdle, rateLimited } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
@@ -127,7 +128,7 @@ let listed = false; // `sessions` loaded at least once (empty before: a channel 
 const counts = new Map<string, number>(); // message_count per session at the last refresh
 const titling = new Set<string>();
 
-const preview = (text: string) => previewText(parseHandoff(text).text).slice(0, 200);
+const preview = (text: string) => previewText(issueSummary(parseHandoff(text).text)).slice(0, 200);
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const send = (ws: ServerWebSocket<Client>, m: ServerMsg) => ws.send(JSON.stringify(m));
 const session = (id: string) => sessions.find((s) => s.session_id === id);

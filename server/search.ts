@@ -16,6 +16,7 @@ import {
   type SearchHit,
   type SearchResult,
 } from "../shared/protocol";
+import { issueSummary } from "../shared/todos";
 
 const DB = process.env.ZEROCLAW_SESSIONS_DB ?? `${process.env.HOME}/.zeroclaw/data/sessions/sessions.db`;
 const MAX_HITS = 3; // per conversation, shown under it
@@ -32,7 +33,7 @@ function visible(role: string, content: string): string | null {
   if (role === "user") {
     let t = parseSkills(stripCutOff(stripDatePrefix(content))).text;
     t = parseCronJob(parseFork(stripSteers(t)).text).text;
-    t = parseResume(t).text;
+    t = issueSummary(parseResume(t).text);
     const { files, text } = splitAttachments(t);
     return [text, ...files.map((f) => f.name)].filter(Boolean).join(" ") || null;
   }
