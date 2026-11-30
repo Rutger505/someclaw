@@ -251,6 +251,9 @@ function forgetIfRecreated(s: GatewaySession) {
     delete state.titled[id];
     delete state.channelTitles[id];
     delete state.previews[id];
+    titleFailedAt.delete(id);
+    const c = convs.get(id);
+    if (c) c.titleError = null;
   }
   state.created[id] = s.created_at;
   save();
@@ -1350,6 +1353,12 @@ async function autoTitle(c: Conv, h: HistoryMessage[]) {
   titling.add(c.id);
   try {
     const name = await generateTitle(state.token, c.id, h, channel);
+    if (name === null) {
+      console.debug(`broker: auto-title ${c.id}: skipped, no user message yet`);
+      c.titleError = null;
+      titleFailedAt.set(c.id, Date.now()); // backfill: don't refetch history every tick
+      return;
+    }
     await api(state.token, `/api/sessions/${encodeURIComponent(c.id)}`, { method: "PUT", body: JSON.stringify({ name }) });
     if (channel) state.channelTitles[c.id] = { at: s!.last_activity, name };
     else state.titled[c.id] = true;

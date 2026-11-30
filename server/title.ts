@@ -26,7 +26,8 @@ export function clean(raw: string) {
   return line.replace(/^(title:\s*)/i, "").replace(/^["'`*#\s]+|["'`*.\s]+$/g, "").slice(0, 60);
 }
 
-/** Web chats: titled by their first exchange. Channel sessions (`recent`): one endless thread, titled by its latest messages. */
+/** Web chats: titled by their first exchange. Channel sessions (`recent`): one endless thread, titled by its latest messages.
+ * null: nothing to title yet (no user message, e.g. a channel session just reset by /new). */
 export async function generateTitle(token: string, id: string, history: HistoryMessage[], recent = false) {
   const chat = history
     .filter((m) => m.role === "user" || m.role === "assistant")
@@ -35,7 +36,7 @@ export async function generateTitle(token: string, id: string, history: HistoryM
   const picked = recent
     ? chat.slice(-6)
     : [chat.find((m) => m.role === "user"), chat.find((m) => m.role === "assistant")].filter((m) => !!m);
-  if (!picked.some((m) => m.role === "user")) throw new Error("title: no user message yet");
+  if (!picked.some((m) => m.role === "user")) return null;
   const max = recent ? 600 : 1500;
   const prompt = [
     recent
