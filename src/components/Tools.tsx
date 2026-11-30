@@ -16,7 +16,8 @@ const brief = (args: unknown) => {
 
 /**
  * A run of tool calls. Collapsed: a 3-row window that slides up as calls arrive (no manual scroll),
- * latest at the bottom; a spawn_subagent call is a row like any other. Clicking a row expands the group
+ * latest at the bottom; a spawn_subagent call is a row like any other, with a still-running subagent's plan and
+ * steps shown under the window until its subagent_end. Clicking a row expands the group
  * with that call opened; the header toggles the group. Expanded: every call, each opening to args + output,
  * a spawn_subagent call with its subagent's plan and steps (a nested tool group) indented under it.
  */
@@ -56,7 +57,10 @@ export function ToolGroup({ tools, live }: { tools: Tool[]; live: boolean }) {
           ))}
         </div>
       ) : (
-        <Ticker tools={tools} live={live} onOpen={openAt} />
+        <>
+          <Ticker tools={tools} live={live} onOpen={openAt} />
+          {live && tools.map((t, i) => t.sub && !t.sub.ended && <SubagentSteps key={t.id || i} sub={t.sub} live={live} />)}
+        </>
       )}
     </div>
   );
