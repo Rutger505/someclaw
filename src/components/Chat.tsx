@@ -933,8 +933,8 @@ function OutboxList({ outbox, running, onNow, onCancel, onEdit }: { outbox: Outb
             <X size={14} />
           </button>
         </div>
-      ) : (
-        <p className="ml-auto text-xs text-faint">{running ? `${n === 1 ? "Goes" : `These ${n} go`} out after this turn, one turn each (smaller context)` : "Sending…"}</p>
+      ) : running ? null : (
+        <p className="ml-auto text-xs text-faint">Sending…</p>
       )}
     </div>
   );
