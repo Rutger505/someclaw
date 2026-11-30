@@ -1,4 +1,4 @@
-import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, CircleHelp, Clock, Copy, ListOrdered, Pencil, Send, Upload, CornerDownRight, GitBranch, ImagePlus, ListPlus, Lock, PanelLeft, Paperclip, Pin, RotateCcw, Square, Terminal, X } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, CircleHelp, Clock, Copy, ListOrdered, Pencil, Send, Upload, CornerDownRight, GitBranch, ImagePlus, ListPlus, MessageCircle, PanelLeft, Paperclip, Pin, RotateCcw, Square, Terminal, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { previewText, splitAttachments, withAttachments, type Attachment } from "../../shared/attachments";
 import type { ClientMsg, Conversation, Outbox, Resume, Scheduled, TurnModel, Usage } from "../../shared/protocol";
@@ -7,16 +7,15 @@ import type { Snapshot } from "../lib/broker";
 import { uploadFile } from "../lib/gateway";
 import { buildItems, type Item } from "../lib/items";
 import { Markdown } from "./Markdown";
-import { convTitle, IconButton, Kbd, StatusIcon } from "./Sidebar";
+import { convTitle, IconButton, StatusIcon } from "./Sidebar";
 import { Plan, ToolGroup } from "./Tools";
 import { ModelSelector } from "./ModelSelector";
 import { clipboardFiles, Editor, type EditorHandle } from "./Editor";
 import { AttachmentChip } from "./Attachments";
 import { editDraft, editDraftElsewhere, getDraft, onDraft } from "../lib/drafts";
 
-/** unlock: true when it applied (channel thread); elsewhere the key stays with the browser. */
 /** stop: stops the running turn; its outbox (messages after it) goes back into the composer. */
-export type ChatHandle = { focus: () => void; rename: () => void; unlock: () => boolean; stop: () => void };
+export type ChatHandle = { focus: () => void; rename: () => void; stop: () => void };
 
 type Props = {
   id: string;
@@ -27,8 +26,6 @@ type Props = {
   deliver: (m: ClientMsg) => Promise<void>;
   onDraft: (empty: boolean) => void;
   onToggleSidebar: () => void;
-  /** Opens another conversation (a fork right after sending it). */
-  onOpen: (id: string) => void;
   /** A message went out (the new-conversation slot moves to its own #id). */
   onSent: () => void;
   usage: Usage | null;
@@ -47,7 +44,7 @@ type Pending = { key: string; name: string; image: boolean; local?: File; file?:
 const synced = (file: Attachment): Pending => ({ key: file.path, name: file.name, image: file.image, file });
 const uploaded = (fs: Pending[]) => fs.flatMap((f) => (f.file ? [f.file] : []));
 
-export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, send, deliver, onDraft: onDraftEmpty, onToggleSidebar, onOpen, onSent, usage, jump, onDropped }, ref) {
+export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, send, deliver, onDraft: onDraftEmpty, onToggleSidebar, onSent, usage, jump, onDropped }, ref) {
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<Pending[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -63,32 +60,20 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   /** rocky waits on an ask_user answer: the composer answers it. */
   const asking = running && items.some((x) => x.kind === "ask" && x.open);
   const historyLen = snap?.id === id ? snap.history.length : 0;
-  const readOnly = !!conv?.channel;
-  // Channel threads start locked: typing there forks, so it takes a deliberate click or Ctrl+Shift+F.
-  const [unlocked, setUnlocked] = useState(false);
-  const locked = readOnly && !unlocked;
+  /** Channel thread (WhatsApp): messages go into it, replies stay here (zeroclaw-patches 0016). */
+  const channel = conv?.channel ?? null;
 
   useImperativeHandle(ref, () => ({
     stop,
     focus: () => input.current?.focus(true),
     rename: () => conv && setRenaming(conv.name ?? ""),
-    unlock: () => {
-      if (!readOnly) return false;
-      if (unlocked) input.current?.focus();
-      else setUnlocked(true);
-      return true;
-    },
   }));
-  useEffect(() => {
-    if (unlocked) input.current?.focus();
-  }, [unlocked]);
 
   // Drafts per conversation (text + uploaded attachments), synced to the server: same composer on every device.
   useEffect(() => {
     const saved = getDraft(id);
     setDraft(saved.text);
     setFiles(saved.files.map(synced));
-    setUnlocked(!!(saved.text || saved.files.length)); // a kept draft means it was unlocked on purpose
     setRenaming(null);
     stick.current = true;
     input.current?.focus();
@@ -96,7 +81,6 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
     return onDraft(id, (d) => {
       setDraft(d.text);
       setFiles((fs) => [...d.files.map((f) => fs.find((p) => p.file?.path === f.path) ?? synced(f)), ...fs.filter((p) => !p.file)]);
-      if (d.text || d.files.length) setUnlocked(true);
     });
   }, [id]);
   useEffect(() => editDraft(id, draft, uploaded(files)), [draft, files]);
@@ -133,7 +117,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   }, [jump, items]);
 
   // Files dropped anywhere on the page land here, also with the overlay sidebar or a dialog over the composer.
-  // Re-registered every render (fresh addFiles/readOnly); the enter/leave count lives in a ref so that survives it.
+  // Re-registered every render (fresh addFiles); the enter/leave count lives in a ref so that survives it.
   const dragDepth = useRef(0);
   useEffect(() => {
     const files = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files");
@@ -158,7 +142,6 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
       dragDepth.current = 0;
       setDragging(false);
       if (!e.dataTransfer!.files.length) return;
-      if (readOnly) setUnlocked(true); // dropping is deliberate enough: continue the thread here
       addFiles(e.dataTransfer!.files);
       onDropped();
     };
@@ -168,7 +151,6 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
       const pasted = clipboardFiles(e.clipboardData);
       if (!pasted.length) return;
       e.preventDefault();
-      if (readOnly) setUnlocked(true);
       addFiles(pasted);
       onDropped();
     };
@@ -207,7 +189,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   let full: { label: string; at: string } | null = null;
   for (const w of usage?.windows ?? [])
     if (w.percent >= 100 && w.resets_at && Date.parse(w.resets_at) > Date.now() && (!full || w.resets_at > full.at)) full = { label: w.label, at: w.resets_at };
-  const queues = !readOnly && !running && !!full;
+  const queues = !running && !!full;
   /** Puts held-back text back in the composer (cancel / edit), before what's typed there. */
   const restore = (texts: string[]) => setDraft((d) => [...texts, d].filter((x) => x.trim()).join("\n\n"));
   function stop() {
@@ -219,7 +201,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const resets = (usage?.windows ?? []).filter((w) => w.key === "five_hour" || w.key === "seven_day");
 
   /** Idle: starts a turn (or queues it while a usage window is full). While rocky works: steers it, or with `after`
-   * goes out after this turn as its own turn. window: at that usage window's next reset. Channel sessions: forks. */
+   * goes out after this turn as its own turn. window: at that usage window's next reset. */
   const submit = (opt: { window?: string; after?: boolean } = {}) => {
     if (!canSend) return;
     const kept = { id, draft: draft.trim(), files };
@@ -227,14 +209,11 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
     setScheduling(false);
     setDraft("");
     setFiles([]);
-    editDraft(id, "", []); // a fork switches conversations in the same render: the effect would miss this one
+    editDraft(id, "", []);
     onSent();
     if (opt.window) return void deliver({ type: "schedule", id, text, window: opt.window }).catch(() => giveBack(kept));
     stick.current = true;
-    if (!readOnly) return void deliver({ type: opt.after && running ? "enqueue" : "send", id, text }).catch(() => giveBack(kept));
-    const fork = crypto.randomUUID();
-    deliver({ type: "fork", from: id, id: fork, text }).catch(() => (onOpen(kept.id), giveBack(kept)));
-    onOpen(fork);
+    deliver({ type: opt.after && running ? "enqueue" : "send", id, text }).catch(() => giveBack(kept));
   };
   /** Not sent (socket down or silent): back into its composer, before whatever was typed since. */
   const idRef = useRef(id);
@@ -279,15 +258,19 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             {conv && <StatusIcon c={conv} compact />}
             <span
               className="truncate text-sm font-medium"
-              onDoubleClick={() => conv && !readOnly && setRenaming(conv.name ?? "")}
+              onDoubleClick={() => conv && setRenaming(conv.name ?? "")}
               title={conv ? "Double-click or F2 to rename" : undefined}
             >
               {conv ? convTitle(conv) : <span className="text-muted">New conversation</span>}
             </span>
-            {conv?.channel && <span className="rounded-md bg-elevated px-1.5 py-0.5 text-xs text-fg-2">{conv.channel} · read-only</span>}
+            {channel && (
+              <span className="flex shrink-0 items-center gap-1 rounded-md bg-elevated px-1.5 py-0.5 text-xs text-fg-2" title={`Messages go into the ${channel} thread; rocky's replies show here, not on ${channel}. Runs on the channel's model.`}>
+                <MessageCircle size={12} /> {channel}
+              </span>
+            )}
           </div>
         )}
-        {!readOnly && <ModelSelector value={snap?.id === id ? snap.model : null} onChange={(ref) => send({ type: "model", id, ref })} />}
+        {!channel && <ModelSelector value={snap?.id === id ? snap.model : null} onChange={(ref) => send({ type: "model", id, ref })} />}
         {conv && (
           <IconButton onClick={() => send({ type: "archive", id, archived: !conv.archived })} title={conv.archived ? "Unarchive (Ctrl+Shift+E)" : "Archive (Ctrl+Shift+E)"}>
             {conv.archived ? <ArchiveRestore size={17} /> : <Archive size={17} />}
@@ -314,9 +297,9 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
               item={item}
               anchor={"at" in item ? item.at : undefined}
               onAnswer={(request_id, answer) => send({ type: "answer", id, request_id, answer })}
-              // Reset to here: own conversations, between turns, only with something below to delete.
+              // Reset to here: own conversations (not channel threads), between turns, only with something below to delete.
               reset={
-                !readOnly && !running && "at" in item && item.at !== undefined && i < items.length - 1
+                !channel && !running && "at" in item && item.at !== undefined && i < items.length - 1
                   ? { below: historyLen - item.at - 1, run: () => send({ type: "reset", id, keep: item.at! + 1, seen: historyLen }) }
                   : undefined
               }
@@ -377,9 +360,6 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
           submit();
         }}
       >
-        {locked ? (
-          <Locked channel={conv?.channel ?? "channel"} onUnlock={() => setUnlocked(true)} />
-        ) : (
           <div className={`rounded-2xl border bg-surface shadow-lg shadow-black/20 transition-colors focus-within:border-accent-dim ${dragging ? "border-accent" : "border-line-strong"}`}>
             {files.length > 0 && (
               <div className="flex flex-wrap gap-1.5 px-3 pt-3">
@@ -406,26 +386,23 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   submit({ after: e.ctrlKey || e.metaKey });
-                } else if (e.key === "Escape" && readOnly && !draft) {
-                  e.preventDefault();
-                  setUnlocked(false); // back to read-only
                 }
               }}
-              placeholder={readOnly ? "Continue in a new someclaw conversation…" : asking ? "Answer rocky…" : running ? "Steer rocky…" : queues ? "Queue a message for rocky…" : "Message rocky…"}
+              placeholder={asking ? "Answer rocky…" : running ? "Steer rocky…" : queues ? "Queue a message for rocky…" : channel ? `Message rocky in the ${channel} thread…` : "Message rocky…"}
               className="max-h-[10.4rem] min-h-12 overflow-y-auto px-4 pt-3.5 pb-1 sm:max-h-64"
             />
             <div className="flex items-center gap-2 px-3 pb-2.5">
               {/* Phones: short status only; the keyboard hints squeezed into a narrow multi-line column next to the buttons. */}
               <span className="min-w-0 truncate text-xs text-faint sm:hidden">
-                {readOnly ? "Continues in a new conversation" : running ? "rocky is working" : queues ? `${full!.label} limit full · queues until ${when(full!.at)}` : ""}
+                {running ? "rocky is working" : queues ? `${full!.label} limit full · queues until ${when(full!.at)}` : ""}
               </span>
               <span className="hidden text-xs text-faint sm:inline">
-                {readOnly
-                  ? "Enter continues in a new conversation with this thread as context · Esc locks again"
-                  : running
-                    ? "rocky is working · Enter steers · Ctrl+Enter after this turn · Esc stops"
-                    : queues
-                      ? `${full!.label} limit full · Enter queues until ${when(full!.at)} (${until(full!.at)})`
+                {running
+                  ? "rocky is working · Enter steers · Ctrl+Enter after this turn · Esc stops"
+                  : queues
+                    ? `${full!.label} limit full · Enter queues until ${when(full!.at)} (${until(full!.at)})`
+                    : channel
+                      ? `Enter sends into the ${channel} thread · reply shows here, not on ${channel}`
                       : "Enter to send · Shift+Enter new line"}
               </span>
               <div className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -466,7 +443,6 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 >
                   <Paperclip size={16} />
                 </button>
-                {!readOnly && (
                   <div className="relative">
                     <button
                       type="button"
@@ -479,7 +455,6 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                     </button>
                     {scheduling && canSend && <ScheduleMenu resets={resets} usageError={usage?.error ?? null} onPick={(window) => submit({ window })} onClose={() => setScheduling(false)} />}
                   </div>
-                )}
                 {running && (
                   <button
                     type="button"
@@ -502,16 +477,15 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                   </button>
                 )}
                 <button
-                  title={readOnly ? "Continue in new conversation (Enter)" : running ? (asking ? "Answer rocky's question (Enter)" : "Steer: into this turn (Enter)") : queues ? `Queue until ${when(full!.at)} (Enter)` : "Send (Enter)"}
+                  title={running ? (asking ? "Answer rocky's question (Enter)" : "Steer: into this turn (Enter)") : queues ? `Queue until ${when(full!.at)} (Enter)` : "Send (Enter)"}
                   disabled={!canSend}
                   className="grid size-8 place-items-center rounded-full bg-accent text-base transition-colors hover:bg-accent-light disabled:bg-elevated disabled:text-faint"
                 >
-                  {readOnly ? <GitBranch size={16} strokeWidth={2.5} /> : running ? <CornerDownRight size={16} strokeWidth={2.5} /> : queues ? <Clock size={16} strokeWidth={2.5} /> : <ArrowUp size={17} strokeWidth={2.5} />}
+                  {running ? <CornerDownRight size={16} strokeWidth={2.5} /> : queues ? <Clock size={16} strokeWidth={2.5} /> : <ArrowUp size={17} strokeWidth={2.5} />}
                 </button>
               </div>
             </div>
           </div>
-        )}
       </form>
 
       {dragging && (
@@ -521,7 +495,6 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             <p className="font-medium">Drop to attach</p>
             <p className="max-w-xs truncate text-sm text-muted">
               {conv ? convTitle(conv) : "New conversation"}
-              {readOnly ? " · continues in a new conversation" : ""}
             </p>
           </div>
         </div>
@@ -529,30 +502,6 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
     </div>
   );
 });
-
-/**
- * Channel thread composer before unlocking. No input exists yet, so stray keys go nowhere; the button never takes focus
- * and ignores keyboard activation (click detail 0), so a space or Enter can't press it by accident.
- */
-function Locked({ channel, onUnlock }: { channel: string; onUnlock: () => void }) {
-  return (
-    <div className="flex items-center gap-3 rounded-2xl border border-line-strong bg-surface px-4 py-3 shadow-lg shadow-black/20">
-      <Lock size={15} className="shrink-0 text-muted" />
-      <span className="min-w-0 flex-1 truncate text-sm text-muted">{channel} thread · read-only</span>
-      <button
-        type="button"
-        tabIndex={-1}
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={(e) => e.detail > 0 && onUnlock()}
-        title="Continue in a new someclaw conversation with this thread as context (Ctrl+Shift+F)"
-        className="flex shrink-0 items-center gap-2 rounded-full bg-elevated py-1.5 pr-2 pl-3 text-sm text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-accent-glow hover:text-fg hover:ring-accent-dim"
-      >
-        <GitBranch size={14} /> Continue here
-        <Kbd className="hidden sm:inline">Ctrl Shift F</Kbd>
-      </button>
-    </div>
-  );
-}
 
 type Reset = { below: number; run: () => void };
 

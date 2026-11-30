@@ -116,8 +116,6 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
         return setSidebar((x) => !x);
       case "focus":
         return chat.current?.focus();
-      case "continue":
-        return chat.current?.unlock() ? undefined : false;
       case "search":
         if (side.current) return side.current.search();
         setSidebar(true);
@@ -168,7 +166,6 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
           jump={jump?.id === openId ? jump : null}
           onDraft={setDraftEmpty}
           onToggleSidebar={() => setSidebar((x) => !x)}
-          onOpen={open}
           onSent={() => !route && setRoute(openId)}
           // overlay sidebar (narrow screens) covers the composer the files went into
           onDropped={() => !wideQuery.matches && setSidebar(false)}

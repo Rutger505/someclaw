@@ -60,7 +60,8 @@ export type SearchResult = { id: string; hits: SearchHit[]; total: number };
 export type Conversation = {
   id: string;
   name: string | null;
-  /** Non-null for channel sessions (e.g. whatsapp.default): read-only here, /ws/chat can't write into them. */
+  /** Non-null for channel sessions (e.g. whatsapp.default): written into over the channel's queue (zeroclaw-patches
+   * 0016), replies stay here; runs on the channel's model, no reset. */
   channel: string | null;
   created_at: string;
   last_activity: string;
@@ -80,7 +81,8 @@ export type Conversation = {
   scheduled: Scheduled[];
 };
 
-/** A conversation continued from a read-only channel session: its first message carries that thread as context. */
+/** Legacy: a conversation an older someclaw forked off a channel session (first message carried that thread as
+ * context). Only parsed, so old forks still render. */
 export type ForkRef = { id: string; channel: string; messages: number };
 
 export type HistoryMessage = {
@@ -134,8 +136,6 @@ export type ClientMsg =
   | ({ type: "enqueue"; id: string; text: string } & Delivered)
   /** Answer the running turn's ask_user question (gateway ask_user frame, zeroclaw-patches 0003). */
   | { type: "answer"; id: string; request_id: string; answer: string }
-  /** Continue read-only channel session `from` in new conversation `id`: `text` plus that thread as context. */
-  | ({ type: "fork"; from: string; id: string; text: string } & Delivered)
   /** Waiting (rate-limited): resume / send the queued messages now instead of at the reset. Outbox held after a
    * failed turn: send its next message. */
   | { type: "flush"; id: string }
@@ -195,15 +195,8 @@ export function parseResume(content: string): { resume: boolean; text: string } 
   return { resume: false, text: content };
 }
 
-// Fork context block, first thing in the forked conversation's first message. The model reads it; the UI hides it.
-const FORK_OPEN = (r: ForkRef) => `<continued-from id="${r.id}" channel="${r.channel}" messages="${r.messages}">`;
-const FORK_CLOSE = "</continued-from>";
+// Legacy fork context block (older someclaw forked channel threads): only parsed, so old forks render without it.
 const FORK_RE = /^<continued-from id="([^"]*)" channel="([^"]*)" messages="(\d+)">[\s\S]*?<\/continued-from>\n\n/;
-
-export function forkPrompt(ref: ForkRef, transcript: string, text: string) {
-  const intro = `Earlier conversation from the ${ref.channel} channel. The user continues it here, in a web chat: your replies go to this chat, not to ${ref.channel}.`;
-  return `${FORK_OPEN(ref)}\n${intro}\n\n${transcript.replaceAll(FORK_CLOSE, "")}\n${FORK_CLOSE}\n\n${text}`;
-}
 
 export function parseFork(content: string): { text: string; fork?: ForkRef } {
   const m = FORK_RE.exec(content);
@@ -247,7 +240,7 @@ export function toolResult(content: string): { id: string; output: string } | nu
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)} [...]` : s);
 
-/** One history message as transcript text (fork context, titles); null = nothing worth showing. */
+/** One history message as transcript text (titles); null = nothing worth showing. */
 export function plainText(m: HistoryMessage, tools = true): string | null {
   if (m.role === "assistant") {
     const { text, calls } = assistantParts(m.content);

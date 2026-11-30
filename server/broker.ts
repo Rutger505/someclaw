@@ -10,20 +10,18 @@ import { previewText } from "../shared/attachments";
 import { keepSubagentEvent } from "../shared/subagent";
 import { errorText, grownIdle, rateLimited } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
+import { keptChannels, OPEN_REFUSALS, reconnectDelay, refusalText, SEND_REFUSALS } from "../shared/channel";
 import {
   RESUME_TEXT,
-  forkPrompt,
   parseCron,
   parseCronJob,
   parseFork,
   parseHandoff,
   parseSkills,
-  plainText,
   stripCutOff,
   stripDatePrefix,
   stripSteers,
   type ClientMsg,
-  type ForkRef,
   type ConvStatus,
   type Conversation,
   type GatewayEvent,
@@ -86,8 +84,31 @@ type Conv = {
   expectUntil?: number;
   /** When the last turn's finish() ended. */
   endedAt?: number;
+  // Channel conversation (WhatsApp; zeroclaw-patches 0016): the socket follows every turn of the session itself.
+  /** Channel id (e.g. whatsapp.default): its socket is a channel socket. */
+  channel?: string;
+  /** Socket kept open while the broker runs (recent channel thread): WhatsApp turns show live, unread works. */
+  keep?: boolean;
+  /** Turn id the channel socket follows; origin: who started it. */
+  channelTurn?: string;
+  origin?: "web" | "channel";
+  /** Sent messages waiting for `accepted` (or a send error), oldest first. */
+  waiters: Waiter[];
+  /** Turn expected but no `attached` yet (message accepted, socket reopened mid-turn): startCheck() looks. */
+  startTimer?: Timer;
+  startChecks?: number;
+  /** Channel socket refused (CHANNEL_SESSION_*): retried slowly. */
+  openError?: string | null;
+  reconnectTimer?: Timer;
+  backoff?: number;
+  /** Socket lost while following a turn: its replay after reopening gets the "reattached" notice. */
+  reattached?: boolean;
+  /** done with no_reply (precheck): no reply in the history to wait for. */
+  noReply?: boolean;
 };
 
+
+type Waiter = { resolve: (m: GatewayEvent) => void; reject: (e: Error) => void };
 
 // Gateway allows wss.max_sessions_per_client (8) sockets: close idle ones.
 const UPSTREAM_IDLE_MS = 60_000;
@@ -114,7 +135,7 @@ const viewed = (id: string) => [...clients].some((ws) => ws.data.sub === id);
 
 function conv(id: string): Conv {
   let c = convs.get(id);
-  if (!c) convs.set(id, (c = { id, status: "idle", error: null, turn: [], tools: [], titleError: null, steers: [], queuedCount: 0, queuedNext: [], early: [] }));
+  if (!c) convs.set(id, (c = { id, status: "idle", error: null, turn: [], tools: [], titleError: null, steers: [], queuedCount: 0, queuedNext: [], early: [], waiters: [] }));
   return c;
 }
 
@@ -203,6 +224,7 @@ function refresh() {
       listError = null;
       listDown = false;
       listed = true;
+      watchChannels();
     } catch (e) {
       listError = msg(e);
       listDown = gatewayDown(e);
@@ -214,7 +236,8 @@ function refresh() {
   })());
 }
 (function poll() {
-  const p = clients.size ? refresh() : Promise.resolve();
+  // until the first list: kept channel sockets (watchChannels) open without a browser too
+  const p = clients.size || !listed ? refresh() : Promise.resolve();
   p.then(() => setTimeout(poll, listDown ? DOWN_RETRY_MS : POLL_MS));
 })();
 
@@ -336,10 +359,15 @@ function record(c: Conv, event: GatewayEvent) {
 /** Gateway socket of a conversation. The model is fixed per socket: a changed choice reopens it between turns. */
 function upstream(c: Conv): Promise<WebSocket> {
   clearTimeout(c.idleTimer);
-  const model = state.models[c.id] ?? "";
+  const ch = session(c.id)?.channel_id;
+  if (ch) c.channel = ch;
+  // channel conversations run on the channel's model (model_provider ignored there)
+  const model = c.channel ? "" : (state.models[c.id] ?? "");
   if (c.upReady && c.upModel !== model && c.status !== "running") dropUpstream(c, "model changed");
   if (c.upReady) return c.upReady;
   if (!state.token) return Promise.reject(new Error("no gateway token: open someclaw in a browser and pair"));
+  clearTimeout(c.reconnectTimer);
+  c.reconnectTimer = undefined;
   const up = chatSocket(state.token, c.id, { model: model || undefined });
   c.up = up;
   c.upModel = model;
@@ -353,6 +381,7 @@ function upstream(c: Conv): Promise<WebSocket> {
       reject(new Error(`gateway socket closed ${e.code} ${e.reason || "(no reason: bad token, unknown agent or wss.max_sessions_per_client)"}`));
       if (c.up !== up) return;
       c.up = c.upReady = undefined;
+      if (c.channel) return channelClosed(c, `${e.code} ${e.reason}`.trim(), opened);
       // Never opened: startTurn's catch fails the turn. Opened: the gateway may still run it (a closed socket doesn't
       // cancel a turn) or it died with a ZeroClaw restart; recover() finds out.
       if (c.status === "running" && !c.finishing && c.attaching) attachFailed(c, `socket closed ${e.code} ${e.reason}`.trim());
@@ -364,7 +393,9 @@ function upstream(c: Conv): Promise<WebSocket> {
     try {
       const m = JSON.parse(String(e.data)) as GatewayEvent;
       if (c.up === up && !QUIET_FRAMES.has(String(m.type))) c.lastFrameAt = Date.now();
-      onEvent(c, m);
+      if (c.up !== up) return; // replaced socket: its late frames would be followed twice
+      if (c.channel) onChannelEvent(c, m);
+      else onEvent(c, m);
     } catch (err) {
       console.error(`broker: bad gateway frame for ${c.id}:`, err);
     }
@@ -380,8 +411,10 @@ function dropUpstream(c: Conv, reason: string) {
 
 function closeWhenIdle(c: Conv) {
   clearTimeout(c.idleTimer);
+  if (c.keep) return;
   c.idleTimer = setTimeout(() => {
-    if (c.status !== "running") c.up?.close(1000, "idle");
+    c.idleTimer = undefined;
+    if (c.status !== "running" && !c.keep) c.up?.close(1000, "idle");
   }, UPSTREAM_IDLE_MS);
 }
 
@@ -447,7 +480,8 @@ function onFrame(c: Conv, m: GatewayEvent) {
     const reset = limited ? frameReset(m as LimitFrame) : null;
     if (reset) noteFrameReset(reset);
     finish(c, "error", error).then(() => {
-      if (limited) scheduleResume(c.id, reset);
+      // channel turns: the channel's own retry/resume handles it, a resume message would be a new WhatsApp-side turn
+      if (limited && !c.channel) scheduleResume(c.id, reset);
     });
   }
 }
@@ -501,6 +535,11 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   c.attaching = c.attached = false;
   c.replay = c.attachTries = 0;
   c.resumeMark = c.expectUntil = undefined;
+  clearTimeout(c.startTimer);
+  const noReply = !!c.noReply;
+  c.channelTurn = c.origin = undefined;
+  c.noReply = c.reattached = false;
+  c.startChecks = 0;
   delete state.inflight[c.id];
   const failed = aborted || status === "error";
   const tools = c.tools;
@@ -512,18 +551,20 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
     try {
       h = await history(c.id);
       // the reply may land in the store a moment after `done`
-      if (!failed && h.at(-1)?.role !== "assistant" && i < 2) h = null;
+      if (!failed && !noReply && h.at(-1)?.role !== "assistant" && i < 2) h = null;
     } catch (e) {
       console.error(`broker: history ${c.id}:`, msg(e));
     }
     if (!h) await Bun.sleep(400);
   }
-  if (tools.length) {
+  // channel sessions store tool calls in the history themselves (native rows): a log would show them twice
+  if (tools.length && !c.channel) {
     // before this turn's reply (aborts store one too: "[interrupted by user]"), else at the end
     const at = h?.at(-1)?.role === "assistant" ? h.length - 1 : (h?.length ?? 0);
     appendTools(c.id, { at, events: tools });
   }
-  if (done && h?.at(-1)?.role === "assistant") {
+  // channel turns: their done frame has no model or tokens
+  if (done && !c.channel && h?.at(-1)?.role === "assistant") {
     // configured ref the turn started on; served ref/model differ on a fallback
     const ran = String(done.provider ?? "");
     const provider = String(done.last_serving_provider_ref ?? done.provider_ref ?? ran);
@@ -548,6 +589,8 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   // right away: a message sent now must not start a turn of its own while ZeroClaw runs the queued one
   const queued = c.queuedNext.length > 0;
   if (queued) startQueued(c, follower);
+  // channel socket: the next turn's frames that came while this one finished
+  if (c.channel && c.early.length) for (const m of c.early.splice(0)) onChannelEvent(c, m);
   await refresh();
   await pushSnapshot(c.id);
   if (h && !failed) autoTitle(c, h);
@@ -562,8 +605,9 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   }
 }
 
-/** Running-turn state for a new turn: prompt shown (the gateway stores it only at turn end) and kept in state.inflight. */
-function begin(c: Conv, text: string, extra: { fork?: ForkRef; next_turn?: true } = {}) {
+/** Running-turn state for a new turn: prompt shown (the gateway stores it only at turn end) and kept in state.inflight.
+ * text null: channel turn (its prompt is in the history from the start, the socket reattaches by itself). */
+function begin(c: Conv, text: string | null, extra: { next_turn?: true } = {}) {
   c.gen = (c.gen ?? 0) + 1;
   c.status = "running";
   c.error = null;
@@ -577,21 +621,34 @@ function begin(c: Conv, text: string, extra: { fork?: ForkRef; next_turn?: true 
   c.steers = [];
   c.queuedCount = 0;
   c.resumeMark = c.expectUntil = undefined;
-  const time = new Date(c.startedAt).toISOString();
-  state.inflight[c.id] = { text, ...(extra.fork && { fork: extra.fork }), startedAt: c.startedAt, time };
-  if (!session(c.id)?.message_count) state.previews[c.id] ??= preview(text);
-  save();
-  record(c, { type: "user", content: text, time, ...extra });
+  if (text !== null) {
+    const time = new Date(c.startedAt).toISOString();
+    state.inflight[c.id] = { text, startedAt: c.startedAt, time };
+    if (!session(c.id)?.message_count) state.previews[c.id] ??= preview(text);
+    save();
+    record(c, { type: "user", content: text, time, ...extra });
+  }
   broadcastList();
 }
 
-/** `fork`: first turn of a conversation continuing a channel session; `context` is that session's transcript. */
-async function startTurn(c: Conv, text: string, fork?: { ref: ForkRef; context: string }) {
-  begin(c, text, fork && { fork: fork.ref });
-  const sent = fork ? forkPrompt(fork.ref, fork.context, text) : text;
+/** Idle conversation: `text` as a new turn. Channel conversations: into the channel's queue (channelSend); refused
+ * there, it goes back to the front of the outbox, held with the error. */
+async function startTurn(c: Conv, text: string) {
+  if (channelOf(c.id)) {
+    const fail = (error: string) => {
+      const out = (state.outbox[c.id] ??= { items: [], held: null });
+      out.items.unshift(text);
+      out.held = error;
+      c.error = error;
+      save();
+      broadcastList();
+    };
+    return void (await channelSend(c, text, fail));
+  }
+  begin(c, text);
   try {
     const up = await upstream(c);
-    up.send(JSON.stringify({ type: "message", content: sent }));
+    up.send(JSON.stringify({ type: "message", content: text }));
   } catch (e) {
     record(c, { type: "error", message: msg(e) });
     finish(c, "error", msg(e));
@@ -611,6 +668,245 @@ function startQueued(c: Conv, follower: boolean) {
     c.recovering = true;
     void recover(c);
   } else for (const m of early) onEvent(c, m);
+}
+
+// ---------- channel conversations (zeroclaw-patches 0016) ----------
+// A /ws/chat socket on a channel session key (WhatsApp) writes into that conversation: a message goes into the
+// channel's queue (`accepted`, or a refusal code), steers a running channel turn like a WhatsApp message, and the reply
+// comes back here only (ZeroClaw keeps it off WhatsApp). The socket follows every turn of the session by itself, any
+// origin: `attached` (+ replay of the frames so far), then live, ending in done/aborted/error. A closed socket never
+// cancels a turn: reopened with backoff, the gateway replays the running turn. Recent channel threads keep their
+// socket open while the broker runs (watchChannels): WhatsApp turns show live, unread works.
+
+const ACCEPT_TIMEOUT_MS = 15_000;
+/** After an accepted message (or a reopen mid-turn) without `attached`: ask (`attach`) at these delays; still nothing
+ * running after the last, the turn ended (or the message ran none). */
+const START_CHECKS_MS = [3_000, 10_000, 30_000, 60_000];
+
+const channelOf = (id: string) => convs.get(id)?.channel ?? session(id)?.channel_id ?? null;
+
+/** Opens the sockets of kept channel threads (recent or viewed), lets the others close when idle. */
+function watchChannels() {
+  if (!state.token) return;
+  const keep = new Set(keptChannels(sessions, new Set([...clients].map((ws) => ws.data.sub).filter((s): s is string => !!s)), Date.now()));
+  for (const c of convs.values()) {
+    if (!c.channel || keep.has(c.id) || !c.keep) continue;
+    console.log(`broker: ${c.id}: channel thread no longer kept open`);
+    c.keep = false;
+    clearTimeout(c.reconnectTimer);
+    c.reconnectTimer = undefined;
+    if (c.up && !c.idleTimer) closeWhenIdle(c);
+  }
+  for (const id of keep) {
+    const c = conv(id);
+    if (!c.keep) console.log(`broker: ${id}: keeping channel socket open (${session(id)?.channel_id})`);
+    c.keep = true;
+    clearTimeout(c.idleTimer);
+    c.idleTimer = undefined;
+    if (!c.up && !c.reconnectTimer) upstream(c).catch(() => {}); // failures: channelClosed() retries
+  }
+}
+
+function onChannelEvent(c: Conv, m: GatewayEvent) {
+  switch (m.type) {
+    case "session_start":
+      if (typeof m.channel === "string") c.channel = m.channel;
+      console.log(`broker: ${c.id}: channel socket open (${c.channel}, ${m.message_count ?? "?"} messages)`);
+      if (c.openError && c.error === c.openError) {
+        c.error = null;
+        broadcastList();
+      }
+      c.openError = null;
+      c.backoff = 0;
+      // reopened mid-turn: the gateway replays a running turn by itself; none = it ended meanwhile
+      if (c.status === "running" && !c.finishing) armStartCheck(c, true);
+      return;
+    case "info":
+      return console.debug(`broker: ${c.id}: gateway info ${m.code ?? JSON.stringify(m)}`);
+    case "connected":
+    case "cron_result":
+      return;
+    case "session_appended":
+      return appended(c.id, m);
+    case "accepted": {
+      const w = c.waiters.shift();
+      if (!w) return console.warn(`broker: ${c.id}: accepted ${m.message_id} without a waiting send`);
+      return w.resolve(m);
+    }
+  }
+  if (m.type === "error") {
+    const code = String(m.code ?? "");
+    if (SEND_REFUSALS.has(code) && c.waiters.length) return c.waiters.shift()!.reject(new Error(refusalText(m)));
+    if (OPEN_REFUSALS.has(code)) {
+      // socket refused: the gateway closes it (1008), channelClosed() reports it
+      c.openError = refusalText(m);
+      return console.warn(`broker: ${c.id}: channel socket refused: ${c.openError}`);
+    }
+    if (NON_FATAL.has(code) || code === "NO_RUNNING_TURN" || code === "UNSUPPORTED_ON_CHANNEL_SESSION" || SEND_REFUSALS.has(code))
+      return console.warn(`broker: ${c.id}: ${refusalText(m)}`);
+  }
+  if (c.finishing) return void c.early.push(m);
+  if (m.type === "attached") return onChannelAttached(c, m);
+  if (c.status !== "running" || !c.channelTurn) {
+    if (m.type === "channel_notice" && c.status === "running") {
+      // reply to a web message that ran no turn (e.g. a command): shown, nothing more to wait for
+      console.log(`broker: ${c.id}: channel notice outside a turn while waiting for one: message ran no turn`);
+      record(c, { type: "notice", message: String(m.content ?? ""), channel: true });
+      c.noReply = true;
+      return void finish(c, "idle");
+    }
+    return console.warn(`broker: ${c.id}: channel ${m.type} outside a followed turn, dropped`);
+  }
+  if (m.type === "channel_turn") {
+    c.origin = m.origin === "web" ? "web" : "channel";
+    console.log(`broker: ${c.id}: following channel turn ${m.turn_id} (origin ${c.origin}, attempt ${m.attempt ?? 0})`);
+  } else {
+    if (m.type === "done" && m.no_reply) c.noReply = true;
+    onFrame(c, m.type === "channel_notice" ? { type: "notice", message: String(m.content ?? ""), channel: true } : m);
+  }
+  if (c.replay && c.status === "running" && !c.finishing && --c.replay === 0) channelReplayed(c);
+}
+
+function onChannelAttached(c: Conv, m: GatewayEvent) {
+  clearTimeout(c.startTimer);
+  if (!m.running) {
+    if (c.status !== "running") return;
+    // our attach: nothing runs. Waiting for the start of an accepted message: ask again a bit later.
+    if (!c.channelTurn && (c.startChecks ?? 0) < START_CHECKS_MS.length) return armStartCheck(c);
+    console.log(`broker: ${c.id}: ${c.channelTurn ? `channel turn ${c.channelTurn} ended while not followed` : "accepted message started no turn"}, reading the history`);
+    return void finish(c, "idle");
+  }
+  const id = String(m.turn_id ?? "");
+  if (c.status === "running" && c.channelTurn && c.channelTurn !== id) {
+    // the followed turn ended while the socket was down; this is the next one (followed once that one finished)
+    console.log(`broker: ${c.id}: channel turn ${c.channelTurn} ended unseen, ${id} runs now`);
+    c.early.push(m);
+    return void finish(c, "idle");
+  }
+  const attempt = Number(m.attempt) || 0;
+  let note: string | null = null;
+  if (c.status === "running" && c.channelTurn === id) {
+    const mark = c.resumeMark;
+    if (!mark || mark.attempt === attempt) {
+      // same run again (socket reopened, or our attach): its replay has every step since the mark
+      if (mark) {
+        c.turn.length = mark.turn;
+        c.tools.length = mark.tools;
+      }
+      if (c.reattached) note = "channel socket reopened: steps above replayed by the gateway";
+    } else {
+      // ZeroClaw restarted and resumed the turn: the killed run's steps stay, the replay is the resumed run's
+      const closed = interruptedCalls(c.tools);
+      const n: GatewayEvent = { type: "notice", message: `ZeroClaw restarted mid-turn and resumed it (attempt ${attempt})` };
+      for (const e of [...closed, n]) {
+        record(c, e);
+        c.tools.push(e);
+      }
+    }
+  } else {
+    if (c.status !== "running") begin(c, null); // WhatsApp turn (or ours, its `accepted` still to come)
+    // the turn's prompt is in the history now: the pending copy goes, the snapshot after the replay shows it
+    c.turn = c.turn.filter((e) => !(e.type === "user" && e.pending_start));
+    c.channelTurn = id;
+  }
+  c.reattached = false;
+  c.startChecks = 0;
+  c.pending = 0;
+  c.lastFrameAt = Date.now();
+  c.resumeMark = { attempt, turn: c.turn.length, tools: c.tools.length };
+  c.replay = Number(m.replayed) || 0;
+  console.log(`broker: ${c.id}: attached to channel turn ${id}${attempt ? ` (attempt ${attempt})` : ""}, ${c.replay} frames replayed`);
+  if (note) c.turn.push({ type: "notice", message: note });
+  if (!c.replay) channelReplayed(c);
+}
+
+function channelReplayed(c: Conv) {
+  void pushSnapshot(c.id).catch((e) => console.error(`broker: snapshot ${c.id}:`, msg(e)));
+  broadcastList();
+}
+
+/** Turn expected on the channel socket but no `attached` yet: `attach` asks (answers running or not). */
+function armStartCheck(c: Conv, reopened = false) {
+  clearTimeout(c.startTimer);
+  if (reopened) c.reattached = !!c.channelTurn;
+  const i = reopened ? 0 : (c.startChecks ?? 0);
+  if (!reopened) c.startChecks = i + 1;
+  c.startTimer = setTimeout(() => {
+    if (c.status !== "running" || c.finishing || c.up?.readyState !== WebSocket.OPEN) return;
+    console.debug(`broker: ${c.id}: no channel turn followed yet, asking the gateway (check ${i + 1})`);
+    c.up.send(JSON.stringify({ type: "attach" }));
+  }, START_CHECKS_MS[Math.min(i, START_CHECKS_MS.length - 1)]);
+}
+
+/** Channel socket closed: pending sends fail, kept (or mid-turn) sockets reopen with backoff. */
+function channelClosed(c: Conv, reason: string, opened: boolean) {
+  clearTimeout(c.startTimer);
+  const refused = c.openError;
+  const error = refused ? `${refused} (socket closed ${reason})` : `gateway socket closed ${reason}`;
+  for (const w of c.waiters.splice(0)) w.reject(new Error(error));
+  const following = c.status === "running" && !c.finishing;
+  if (refused) {
+    console.warn(`broker: ${c.id}: channel socket closed after refusal: ${error}`);
+    c.error = refused;
+    if (following) {
+      record(c, { type: "error", message: error });
+      void finish(c, "error", error);
+    }
+    broadcastList();
+  } else if (opened) console.log(`broker: ${c.id}: channel socket closed ${reason}${following ? " mid-turn (the turn keeps running)" : ""}`);
+  else console.warn(`broker: ${c.id}: channel socket failed to open: ${reason}`);
+  if (following && !refused) c.reattached = !!c.channelTurn;
+  if (!c.keep && !(following && !refused)) return;
+  const delay = reconnectDelay(c.backoff ?? 0, !!refused);
+  c.backoff = (c.backoff ?? 0) + 1;
+  console.log(`broker: ${c.id}: reopening channel socket in ${delay} ms (attempt ${c.backoff})`);
+  clearTimeout(c.reconnectTimer);
+  c.reconnectTimer = setTimeout(() => {
+    c.reconnectTimer = undefined;
+    if (!c.up && (c.keep || c.status === "running")) upstream(c).catch(() => {}); // failures: closed again, retried
+  }, delay);
+}
+
+/** Message into a channel conversation: idle starts a channel turn, running steers it (ZeroClaw decides; a turn past
+ * its last step runs it as the next turn). Waits for `accepted` so refusals reach the composer. */
+async function channelSend(c: Conv, text: string, fail: Fail): Promise<string | undefined> {
+  let m: GatewayEvent;
+  try {
+    const up = await upstream(c);
+    m = await new Promise<GatewayEvent>((resolve, reject) => {
+      const w: Waiter = {
+        resolve: (m) => (clearTimeout(t), resolve(m)),
+        reject: (e) => (clearTimeout(t), reject(e)),
+      };
+      const t = setTimeout(() => {
+        c.waiters.splice(c.waiters.indexOf(w), 1);
+        reject(new Error(`no answer to the message within ${ACCEPT_TIMEOUT_MS / 1000} s (it may still arrive)`));
+      }, ACCEPT_TIMEOUT_MS);
+      c.waiters.push(w);
+      up.send(JSON.stringify({ type: "message", content: text }));
+    });
+  } catch (e) {
+    console.warn(`broker: ${c.id}: message into ${c.channel ?? "channel"} conversation refused: ${msg(e)}`);
+    return void fail(msg(e));
+  }
+  const running = c.status === "running" && !c.finishing;
+  console.log(`broker: ${c.id}: message ${m.message_id} accepted by ${c.channel} (turn running: ${!!m.turn_running}, following: ${running})`);
+  if (!session(c.id)?.message_count) state.previews[c.id] ??= preview(text);
+  if (running || m.turn_running) {
+    if (!running) {
+      begin(c, null);
+      armStartCheck(c);
+    }
+    record(c, { type: "user", content: text, steer: true, time: new Date().toISOString() });
+    c.steers.push(text);
+    broadcastList();
+    return "steered into the running channel turn";
+  }
+  begin(c, null);
+  // shown until the turn starts (then the history has it)
+  record(c, { type: "user", content: text, time: new Date().toISOString(), pending_start: true });
+  armStartCheck(c);
+  return `sent into the ${c.channel} conversation`;
 }
 
 // ---------- restarts mid-turn ----------
@@ -783,12 +1079,12 @@ function recoverInflight() {
 
 const SILENCE_MS = Number(process.env.SOMECLAW_SILENCE_MS) || 10 * 60_000;
 // Socket/handshake frames: not a sign the turn is alive.
-const QUIET_FRAMES = new Set(["session_start", "connected", "connect"]);
+const QUIET_FRAMES = new Set(["session_start", "connected", "connect", "accepted", "info"]);
 
 setInterval(() => {
   const now = Date.now();
   for (const c of convs.values())
-    if (c.status === "running" && !c.finishing && !c.recovering && !c.resumePending && !c.pending && now - (c.lastFrameAt ?? now) > SILENCE_MS) stalled(c);
+    if (c.status === "running" && !c.finishing && !c.recovering && !c.resumePending && !c.pending && !(c.channel && !c.up) && now - (c.lastFrameAt ?? now) > SILENCE_MS) stalled(c);
 }, Math.min(15_000, SILENCE_MS / 2));
 
 async function stalled(c: Conv) {
@@ -1069,37 +1365,13 @@ async function autoTitle(c: Conv, h: HistoryMessage[]) {
   }
 }
 
-// ---------- forks ----------
-
-// Context for a fork: the channel thread's latest messages, oldest dropped first to stay under the caps.
-const FORK_MAX_MESSAGES = 60;
-const FORK_MAX_CHARS = 40_000;
-const FORK_MAX_MESSAGE_CHARS = 4_000;
-
-function transcript(h: HistoryMessage[]) {
-  const lines: string[] = [];
-  let chars = 0;
-  for (const m of h.filter((m) => m.role === "user" || m.role === "assistant" || m.role === "tool").reverse()) {
-    const text = plainText(m);
-    if (!text) continue;
-    const content = text.length > FORK_MAX_MESSAGE_CHARS ? `${text.slice(0, FORK_MAX_MESSAGE_CHARS)} [...]` : text;
-    const line = `${m.role === "user" ? "User" : m.role === "tool" ? "Tool" : "Assistant"} (${m.created_at}): ${content}`;
-    if (lines.length >= FORK_MAX_MESSAGES || chars + line.length > FORK_MAX_CHARS) break;
-    lines.unshift(line);
-    chars += line.length;
-  }
-  return { text: lines.join("\n\n"), messages: lines.length };
-}
-
 // ---------- browser messages ----------
 
-/** Why `id` can't be written to from here, or null. Waits for the first session list: before it, a channel session
- * (WhatsApp) looked writable and a message went into a new gateway session under the same id. */
-async function readOnly(id: string) {
+/** Why nothing can be sent to `id` yet, or null. Waits for the first session list: before it, a channel session
+ * (WhatsApp) can't be told apart and its socket would be handled as a gateway one. */
+async function notListed() {
   if (!listed) await refresh();
-  if (!listed) return `session list not loaded yet (${listError}): can't tell whether this is a channel session`;
-  const ch = session(id)?.channel_id;
-  return ch ? `${ch} conversation: read-only here (/ws/chat can't write into channel sessions); send it as a fork instead` : null;
+  return listed ? null : `session list not loaded yet (${listError}): can't tell whether this is a channel session`;
 }
 
 /** The new-conversation slot got a message: it's a conversation now, every browser moves to a fresh slot. */
@@ -1119,9 +1391,10 @@ async function sendText(id: string, raw: string, fail: Fail): Promise<string | u
   const text = raw.trim();
   if (!text) return;
   if (id === state.fresh) rotateFresh();
-  const ro = await readOnly(id);
+  const ro = await notListed();
   if (ro) return void fail(ro);
   const c = conv(id);
+  const channel = channelOf(id);
   // Turn just ended (loading history): injecting now would land after `done`. Wait it out, then start a turn.
   for (let i = 0; c.finishing && i < 100; i++) await Bun.sleep(100);
   if (c.status !== "running") {
@@ -1138,11 +1411,12 @@ async function sendText(id: string, raw: string, fail: Fail): Promise<string | u
       await resumeNow(id);
       return "queued behind the rate-limited messages, sending now";
     }
+    if (channel) return channelSend(c, text, fail);
     await startTurn(c, text);
     return "started a turn";
   }
   // No socket while recovering: ZeroClaw's steer route reaches the turn (also one waiting to resume).
-  if (c.recovering) return steerRest(c, text, fail);
+  if (c.recovering && !channel) return steerRest(c, text, fail);
   // rocky is blocked on ask_user: a steer would only land after it times out
   const q = openQuestion(c);
   if (q) {
@@ -1153,6 +1427,7 @@ async function sendText(id: string, raw: string, fail: Fail): Promise<string | u
       return void fail(`answer: ${msg(e)}`);
     }
   }
+  if (channel) return channelSend(c, text, fail);
   try {
     const up = await upstream(c);
     record(c, { type: "user", content: text, steer: true, time: new Date().toISOString() });
@@ -1190,7 +1465,7 @@ async function enqueue(id: string, raw: string, fail: Fail): Promise<string | un
   const text = raw.trim();
   if (!text) return;
   if (id === state.fresh) rotateFresh();
-  const ro = await readOnly(id);
+  const ro = await notListed();
   if (ro) return void fail(ro);
   const c = conv(id);
   if (c.status !== "running" && !c.finishing && !runningElsewhere.has(id)) return sendText(id, text, fail);
@@ -1202,19 +1477,9 @@ async function enqueue(id: string, raw: string, fail: Fail): Promise<string | un
   return "queued after rocky's running turn (outbox)";
 }
 
-async function fork(from: string, id: string, raw: string, fail: Fail): Promise<string | undefined> {
-  const text = raw.trim();
-  if (!text) return;
-  const src = session(from);
-  if (!src?.channel_id) return void fail(`fork: ${from} is not a channel conversation`);
-  if (session(id) || convs.get(id)?.status === "running") return void fail(`fork: conversation ${id} already exists`);
-  const context = transcript(await history(from));
-  await startTurn(conv(id), text, { ref: { id: from, channel: src.channel_id, messages: context.messages }, context: context.text });
-  return `forked ${src.channel_id} conversation ${from} into a new conversation`;
-}
-
 /** POST /someclaw/send (dev-env bin/someclaw-thread send: Claude Code handoffs). Same paths as the composer's enqueue:
- * idle starts a turn, running goes to the outbox. Channel sessions fork into a new conversation; to null: new one. */
+ * idle starts a turn, running goes to the outbox; channel sessions too (written into, zeroclaw-patches 0016). to null:
+ * new conversation. */
 export async function post(to: string | null, text: string): Promise<{ id: string; action: string } | { error: string; status: number }> {
   if (!text.trim()) return { error: "empty message", status: 400 };
   let error: string | null = null;
@@ -1226,9 +1491,6 @@ export async function post(to: string | null, text: string): Promise<{ id: strin
   if (to === null) {
     id = crypto.randomUUID();
     action = await enqueue(id, text, fail);
-  } else if (session(to)?.channel_id) {
-    id = crypto.randomUUID();
-    action = await fork(to, id, text, fail);
   } else if (session(to) || convs.has(to)) {
     id = to;
     action = await enqueue(id, text, fail);
@@ -1258,6 +1520,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       ws.data.sub = m.id;
       if (!m.id) return;
       markSeen(m.id);
+      watchChannels(); // open channel thread: its socket follows WhatsApp turns live
       broadcastList();
       return send(ws, await snapshot(m.id));
 
@@ -1280,9 +1543,6 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       return;
     }
 
-    case "fork":
-      return void (await fork(m.from, m.id, m.text, fail));
-
     case "flush": {
       if (state.resume[m.id]) {
         console.log(`broker: ${m.id}: send now (${ws.data.ua})`);
@@ -1298,7 +1558,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
     case "schedule": {
       const text = m.text.trim();
       if (!text) return;
-      const ro = await readOnly(m.id);
+      const ro = await notListed();
       if (ro) return fail(ro);
       try {
         schedule(m.id, text, m.window);
@@ -1371,8 +1631,10 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
 
     // Reset to here: history after history[keep - 1] is deleted, the model's context included.
     case "reset": {
-      const ro = await readOnly(m.id);
+      const ro = await notListed();
       if (ro) return fail(`reset: ${ro}`);
+      const ch = channelOf(m.id);
+      if (ch) return fail(`reset: ${ch} conversation: the channel keeps its own history cache, truncating it from here isn't supported`);
       await refresh();
       const c = conv(m.id);
       if (c.status === "running" || c.finishing || runningElsewhere.has(m.id)) return fail("reset: a turn is running, stop it first");
@@ -1395,8 +1657,10 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
 
     case "model": {
       if (m.ref !== null && !/^[\w-]+\.[\w-]+$/.test(m.ref)) return fail(`model: bad provider ref ${JSON.stringify(m.ref)}`);
-      const ro = await readOnly(m.id);
+      const ro = await notListed();
       if (ro) return fail(`model: ${ro}`);
+      const ch = channelOf(m.id);
+      if (ch) return fail(`model: ${ch} conversation: runs on the channel's model (model_provider ignored there)`);
       if (m.ref) state.models[m.id] = m.ref;
       else delete state.models[m.id];
       save();
