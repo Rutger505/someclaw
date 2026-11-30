@@ -89,8 +89,11 @@ export type HistoryMessage = {
   created_at: string;
   /** User message that continued a channel session (content is then only what the user typed). */
   fork?: ForkRef;
-  /** Assistant message the broker posted with a cron job's run result (content is then only the run's output). */
+  /** Assistant message an older broker posted with a cron job's run result (content is then only the run's output). */
   cron?: CronRun;
+  /** User message ZeroClaw appended for a cron run (`[cron:<id> <name>] <prompt>`, zeroclaw-patches 0015; content is
+   * then only the prompt). The run's output follows as a normal assistant message. */
+  cronJob?: CronJob;
   /** Pinned skills an older broker sent along with this user message (content is then only what the user typed). */
   skills?: LoadedSkill[];
 };
@@ -98,8 +101,11 @@ export type HistoryMessage = {
 /** A skill's SKILL.md as sent along; hash: of its content, so a changed skill is sent again. */
 export type LoadedSkill = { name: string; hash: string };
 
-/** A run of a cron job created in this conversation (server/cron.ts). */
+/** A run of a cron job an older broker posted into this conversation (legacy <cron-run> block). */
 export type CronRun = { job: string; name: string | null; run: number; status: string; at: string };
+
+/** Cron job whose run ZeroClaw appended to this conversation. */
+export type CronJob = { job: string; name: string | null };
 
 /** Tool events of a finished turn, shown before history[at] (its assistant reply). Gateway /ws/chat history has no tools. */
 export type ToolLog = { at: number; events: GatewayEvent[] };
@@ -268,16 +274,17 @@ export const stripCutOff = (content: string) => content.replace(CUT_RE, "");
 export const stripSteers = (content: string) => content.replace(STEERS_RE, "");
 
 // ---------- cron results ----------
-// The gateway delivers cron output only to channels (WhatsApp, ...), never back to a /ws/chat conversation. The broker
-// posts each run of a job created in a conversation into it as an assistant message, so the model sees it too.
+// ZeroClaw appends each scheduled run to the conversation the job was made in (zeroclaw-patches 0015): user
+// `[cron:<id> <name>] <prompt>`, then the output as assistant. Older someclaw posted runs itself as an assistant
+// message in a <cron-run> block: only parsed, so old history still renders as a cron card.
 
 const CRON_RE = /^<cron-run job="([^"]*)" name="([^"]*)" run="(\d+)" status="([^"]*)" at="([^"]*)">\n(?:\[someclaw\][^\n]*\n\n)?([\s\S]*)\n<\/cron-run>$/;
-const attr = (s: string) => s.replace(/[<>"\n]/g, " ");
+const CRON_JOB_RE = /^\[cron:(\S+?)(?: (.*?))?\] ?([\s\S]*)$/;
 
-export function cronMessage(r: CronRun, output: string) {
-  // The transcript has no tool calls: without this line the model doesn't know it created the job.
-  const intro = `[someclaw] Run result of cron job ${r.name ? `"${r.name}" ` : ""}(${r.job}), which you created earlier in this conversation. Posted here by someclaw when it ran; not written by you.`;
-  return `<cron-run job="${attr(r.job)}" name="${attr(r.name ?? "")}" run="${r.run}" status="${attr(r.status)}" at="${attr(r.at)}">\n${intro.replaceAll("\n", " ")}\n\n${output.replaceAll("</cron-run>", "</cron_run>")}\n</cron-run>`;
+export function parseCronJob(content: string): { text: string; cronJob?: CronJob } {
+  const m = CRON_JOB_RE.exec(content);
+  if (!m) return { text: content };
+  return { text: m[3]!, cronJob: { job: m[1]!, name: m[2]?.trim() || null } };
 }
 
 export function parseCron(content: string): { text: string; cron?: CronRun } {

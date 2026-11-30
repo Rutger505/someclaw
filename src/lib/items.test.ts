@@ -54,3 +54,23 @@ test("send time: live user events carry the broker's time, stored messages the g
   const stored = buildItems(snap({ history: [{ role: "user", content: "hi", created_at: "2026-11-24T18:06:24.123456789Z" }] }));
   expect(stored[0]).toMatchObject({ kind: "user", sent: "2026-11-24T18:06:24.123456789Z" });
 });
+
+test("cron: ZeroClaw's appended run shows a badge, an old posted run still a cron card", () => {
+  const items = buildItems(
+    snap({
+      history: [
+        { role: "assistant", content: "pong", created_at: "t0", cron: { job: "j1", name: "ping", run: 7, status: "ok", at: "t0" } },
+        { role: "user", content: "Summarise", created_at: "t1", cronJob: { job: "j2", name: "nightly" } },
+        { role: "assistant", content: "done", created_at: "t2" },
+      ],
+    }),
+  );
+  expect(items[0]).toMatchObject({ kind: "cron", text: "pong", cron: { name: "ping" } });
+  expect(items[1]).toMatchObject({ kind: "user", text: "Summarise", cronJob: { job: "j2", name: "nightly" } });
+  expect(items[2]).toMatchObject({ kind: "agent", text: "done" });
+});
+
+test("turn_timeout error frame: real error with its budget", () => {
+  const items = buildItems(snap({ turn: [{ type: "user", content: "go" }, { type: "error", code: "turn_timeout", budget_secs: 600 }] }));
+  expect(items.at(-1)).toEqual({ kind: "meta", text: "error: turn_timeout: turn hit the 600 s wall clock", error: true });
+});

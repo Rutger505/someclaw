@@ -18,3 +18,15 @@ export function rateLimited(m: GatewayEvent): boolean {
   if (m.code === "turn_timeout") return false;
   return /rate.?limit/i.test(`${m.code ?? ""} ${m.message ?? JSON.stringify(m)}`);
 }
+
+/** Sessions whose message_count changed since the last list poll while no turn ran here (cron run appended without
+ * an open socket to get session_appended on, dashboard turn): open browsers need a fresh snapshot. Updates `counts`. */
+export function grownIdle(counts: Map<string, number>, sessions: { session_id: string; message_count: number }[], busy: (id: string) => boolean): string[] {
+  const grown: string[] = [];
+  for (const s of sessions) {
+    const before = counts.get(s.session_id);
+    counts.set(s.session_id, s.message_count);
+    if (before !== undefined && before !== s.message_count && !busy(s.session_id)) grown.push(s.session_id);
+  }
+  return grown;
+}

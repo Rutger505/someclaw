@@ -4,17 +4,17 @@ import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { AGENT, api, chatSocket, GatewayError, gatewayDown, tokenValid, truncateSession, type GatewaySession } from "./gateway";
 import { appendTools, appendTurn, readTools, readTurns, save, state, truncateTools, truncateTurns } from "./state";
 import { generateTitle, TITLE_PREFIX } from "./title";
-import { pollCronNow, startCronPoller, trackCron } from "./cron";
 import { frameReset, limitedUntil, noteFrameReset, onUsage, planResume, pollUsage, startUsagePoller, usage, type FrameReset, type LimitFrame } from "./usage";
 import { search } from "./search";
 import { previewText } from "../shared/attachments";
 import { keepSubagentEvent } from "../shared/subagent";
-import { errorText, rateLimited } from "../shared/frames";
+import { errorText, grownIdle, rateLimited } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
 import {
   RESUME_TEXT,
   forkPrompt,
   parseCron,
+  parseCronJob,
   parseFork,
   parseHandoff,
   parseSkills,
@@ -84,6 +84,8 @@ type Conv = {
   early: GatewayEvent[];
   /** Server-side queued turn: not listed as running yet until this time (waits for the session). */
   expectUntil?: number;
+  /** When the last turn's finish() ended. */
+  endedAt?: number;
 };
 
 
@@ -100,7 +102,8 @@ let sessions: GatewaySession[] = [];
 let runningElsewhere = new Set<string>(); // turns started outside someclaw (dashboard, WhatsApp)
 let listError: string | null = null;
 let listDown = false; // last refresh failed because the gateway was down
-let listed = false; // `sessions` loaded at least once (empty before: every channel session would look writable)
+let listed = false; // `sessions` loaded at least once (empty before: a channel session would look like a gateway one)
+const counts = new Map<string, number>(); // message_count per session at the last refresh
 const titling = new Set<string>();
 
 const preview = (text: string) => previewText(parseHandoff(text).text).slice(0, 200);
@@ -190,6 +193,11 @@ function refresh() {
         // First sighting counts as seen: only activity after that is unread.
         if (!(s.session_id in state.seen) || viewed(s.session_id)) markSeen(s.session_id);
       }
+      for (const id of grownIdle(counts, sessions, busyHere)) {
+        // Appended without a turn here (cron run while no socket was open, dashboard): open browsers catch up.
+        console.debug(`broker: ${id}: history grew outside a turn here, pushing a fresh snapshot`);
+        void pushSnapshot(id).catch((e) => console.error(`broker: snapshot ${id}:`, msg(e)));
+      }
       backfillPreviews();
       backfillTitles();
       listError = null;
@@ -270,8 +278,9 @@ async function history(id: string): Promise<HistoryMessage[]> {
     if (m.role !== "user") return m;
     // old <cut-off-turn>/<unprocessed-steers> blocks: stripped
     const { text: unskilled, skills } = parseSkills(stripCutOff(stripDatePrefix(m.content)));
-    const { text, fork } = parseFork(stripSteers(unskilled));
-    return { ...m, content: text, ...(fork && { fork }), ...(skills && { skills }) };
+    const { text: unforked, fork } = parseFork(stripSteers(unskilled));
+    const { text, cronJob } = parseCronJob(unforked);
+    return { ...m, content: text, ...(fork && { fork }), ...(skills && { skills }), ...(cronJob && { cronJob }) };
   });
 }
 
@@ -291,6 +300,24 @@ async function pushSnapshot(id: string) {
   if (!subs.length) return;
   const m = await snapshot(id);
   for (const ws of subs) if (ws.data.sub === id) send(ws, m);
+}
+
+/** A turn runs here or just ended (finish() pushed its snapshot; a cron run right after it comes as session_appended on
+ * the still-open socket). */
+function busyHere(id: string) {
+  const c = convs.get(id);
+  return !!c && (c.status === "running" || !!c.finishing || Date.now() - (c.endedAt ?? 0) < 10_000);
+}
+
+/** session_appended (zeroclaw-patches 0015): ZeroClaw appended a cron run's exchange to this conversation. */
+function appended(id: string, m: GatewayEvent) {
+  console.log(`broker: ${id}: ${m.source ?? "?"} appended ${m.messages ?? "?"} message(s) (job ${m.job_id ?? "?"})`);
+  if (id in state.archived) {
+    delete state.archived[id]; // new activity: back in the list
+    save();
+  }
+  void refresh();
+  void pushSnapshot(id).catch((e) => console.error(`broker: snapshot ${id}:`, msg(e)));
 }
 
 // ---------- turns ----------
@@ -370,8 +397,9 @@ function onEvent(c: Conv, m: GatewayEvent) {
 
 function onFrame(c: Conv, m: GatewayEvent) {
   if (m.type === "session_start" || m.type === "thinking") return;
-  // Broadcast to every open gateway socket, persisted nowhere: only a hint that a run just finished.
-  if (m.type === "cron_result") return pollCronNow();
+  // Broadcast to every open gateway socket: a run finished. ZeroClaw delivers it itself (session_appended).
+  if (m.type === "cron_result") return;
+  if (m.type === "session_appended") return appended(c.id, m);
   if (c.status !== "running" || c.finishing) {
     // queued steer's turn starting on this socket while the last one finishes: replayed once it's set up
     if (c.queuedNext.length) return void c.early.push(m);
@@ -398,7 +426,6 @@ function onFrame(c: Conv, m: GatewayEvent) {
   record(c, m);
   if (STEP_TYPES.has(m.type)) {
     c.tools.push(m);
-    if (m.type === "tool_result") trackCron(c.id, m);
   }
   if (m.type === "tool_call" || m.type === "approval_request") c.pending = (c.pending ?? 0) + 1;
   if (m.type === "tool_result" || m.type === "sop_approval_result") c.pending = Math.max(0, (c.pending ?? 0) - 1);
@@ -514,6 +541,7 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   }
   c.status = status;
   c.finishing = false;
+  c.endedAt = Date.now();
   c.error = error;
   c.turn = [];
   save();
@@ -984,16 +1012,6 @@ onUsage((u) => {
 startUsagePoller(() => clients.size > 0 || Object.keys(state.resume).length > 0 || Object.keys(state.scheduled).length > 0);
 recoverInflight();
 
-startCronPoller({
-  busy: (id) => {
-    const c = convs.get(id);
-    return c?.status === "running" || !!c?.finishing || runningElsewhere.has(id);
-  },
-  posted: (id) => {
-    refresh();
-    pushSnapshot(id).catch((e) => console.error(`broker: snapshot ${id}:`, msg(e)));
-  },
-});
 
 // Failed titles retry after TITLE_RETRY_MS (e.g. titler agent missing until zeroclaw-config is merged), not every poll.
 const TITLE_RETRY_MS = 10 * 60_000;

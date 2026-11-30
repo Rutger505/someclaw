@@ -594,6 +594,11 @@ function RowBody({ item, reset, onAnswer }: RowProps) {
               <GitBranch size={12} /> continued from {item.fork.channel} · {item.fork.messages} messages as context
             </a>
           )}
+          {item.cronJob && (
+            <span className="flex items-center gap-1 text-xs text-accent" title={`cron job ${item.cronJob.job}: run appended by ZeroClaw`}>
+              <Clock size={12} /> cron{item.cronJob.name ? ` · ${item.cronJob.name}` : ` · ${item.cronJob.job}`}
+            </span>
+          )}
           {item.handoff && (
             <span className="flex items-center gap-1 text-xs text-accent" title={`<handoff from="${item.handoff.from}" host="${item.handoff.host}">`}>
               <Terminal size={12} /> from {item.handoff.from === "claude-code" ? "Claude Code" : item.handoff.from} @ {item.handoff.host}

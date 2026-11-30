@@ -6,6 +6,7 @@ import { splitAttachments } from "../shared/attachments";
 import {
   assistantParts,
   parseCron,
+  parseCronJob,
   parseFork,
   parseResume,
   parseSkills,
@@ -30,7 +31,7 @@ function open() {
 function visible(role: string, content: string): string | null {
   if (role === "user") {
     let t = parseSkills(stripCutOff(stripDatePrefix(content))).text;
-    t = parseFork(stripSteers(t)).text;
+    t = parseCronJob(parseFork(stripSteers(t)).text).text;
     t = parseResume(t).text;
     const { files, text } = splitAttachments(t);
     return [text, ...files.map((f) => f.name)].filter(Boolean).join(" ") || null;

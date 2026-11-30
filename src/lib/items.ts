@@ -1,4 +1,4 @@
-import { assistantParts, parseHandoff, parseResume, toolResult, type CronRun, type ForkRef, type GatewayEvent, type Handoff, type LoadedSkill, type TurnModel } from "../../shared/protocol";
+import { assistantParts, parseHandoff, parseResume, toolResult, type CronJob, type CronRun, type ForkRef, type GatewayEvent, type Handoff, type LoadedSkill, type TurnModel } from "../../shared/protocol";
 import { errorText } from "../../shared/frames";
 import type { Snapshot } from "./broker";
 
@@ -10,11 +10,11 @@ export type Item =
   /** at: index in the persisted history (reset to here); absent for the running turn. */
   /** nextTurn: steer ZeroClaw took as the next turn (past the running one's last step), or the prompt of that turn.
    * unprocessed: steer an older broker found the turn never took in (old tool logs only). */
-  | { kind: "user"; text: string; steer?: boolean; nextTurn?: boolean; unprocessed?: boolean; fork?: ForkRef; skills?: LoadedSkill[]; handoff?: Handoff; at?: number; sent?: string }
+  | { kind: "user"; text: string; steer?: boolean; nextTurn?: boolean; unprocessed?: boolean; fork?: ForkRef; skills?: LoadedSkill[]; handoff?: Handoff; cronJob?: CronJob; at?: number; sent?: string }
   /** turn: model, tokens, duration, when known (turns finished in someclaw since this was added). */
   | { kind: "agent"; text: string; live?: boolean; at?: number; turn?: TurnModel; sent?: string }
   | { kind: "tools"; tools: Tool[]; live?: boolean }
-  /** Run result of a cron job created in this conversation, posted by the broker. */
+  /** Run result of a cron job, posted by an older broker (<cron-run> block). */
   | { kind: "cron"; text: string; cron: CronRun; at: number }
   /** TodoWrite plan (gateway "plan" event); a newer one in the same turn replaces it. */
   | { kind: "plan"; entries: PlanEntry[]; live?: boolean }
@@ -149,7 +149,7 @@ export function buildItems(s: Snapshot): Item[] {
     if (m.role === "user") {
       const r = parseResume(m.content);
       if (r.resume) items.push({ kind: "meta", text: RESUME_META });
-      if (r.text) items.push({ kind: "user", ...parseHandoff(r.text), fork: m.fork, skills: m.skills, at: i, sent: m.created_at });
+      if (r.text) items.push({ kind: "user", ...parseHandoff(r.text), fork: m.fork, skills: m.skills, ...(m.cronJob && { cronJob: m.cronJob }), at: i, sent: m.created_at });
     }
     else if (m.role === "assistant" && m.cron) items.push({ kind: "cron", text: m.content, cron: m.cron, at: i });
     else if (m.role === "assistant") {
