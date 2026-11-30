@@ -70,7 +70,7 @@ export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "stat
   );
 }
 
-/** Search box handle: Ctrl+K focuses it. */
+/** Search box handle: Ctrl+K opens + focuses it. */
 export type SidebarHandle = { search: () => void };
 
 type Props = {
@@ -96,8 +96,11 @@ type Props = {
 export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage, found, onSearch, onJump, list, listError, link, openId, onOpen, onNew, onArchive, onHelp, todos, issueOpen, onIssue }, ref) {
   const [showArchived, setShowArchived] = useState(false);
   const [q, setQ] = useState("");
+  // Search box hidden until Ctrl+K or the Search button; autoFocus focuses it on open.
+  const [searchOpen, setSearchOpen] = useState(false);
   const box = useRef<HTMLInputElement>(null);
-  const focusSearch = () => (box.current?.focus(), box.current?.select());
+  const focusSearch = () => (searchOpen ? (box.current?.focus(), box.current?.select()) : setSearchOpen(true));
+  const closeSearch = () => (query(""), setSearchOpen(false));
   useImperativeHandle(ref, () => ({ search: focusSearch }));
   const active = list?.filter((c) => !c.archived) ?? [];
   const archived = list?.filter((c) => c.archived) ?? [];
@@ -121,8 +124,11 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
 
       <div className="flex gap-1 px-3 pb-2">
         <button
-          onClick={focusSearch}
+          // mousedown would blur an empty box (closing it) before the click toggles it.
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => (searchOpen ? closeSearch() : focusSearch())}
           title="Search conversations (Ctrl+K)"
+          aria-expanded={searchOpen}
           className="flex h-9 shrink-0 items-center gap-1.5 rounded-md border border-line-strong px-2 text-[13px] text-fg-2 transition-colors hover:border-accent-dim hover:bg-accent-glow hover:text-accent-light"
         >
           <SearchIcon size={16} className="shrink-0" />
@@ -139,18 +145,21 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
         </a>
       </div>
 
+      {searchOpen && (
       <div className="px-3 pb-2">
-        <div className="flex h-8 items-center gap-2 rounded-md bg-input px-2.5 ring-1 ring-line focus-within:ring-accent-dim">
+        <div className="flex h-8 origin-top items-center gap-2 rounded-md bg-input px-2.5 ring-1 ring-line transition-[opacity,scale] duration-150 ease-out focus-within:ring-accent-dim motion-reduce:transition-none starting:scale-y-75 starting:opacity-0">
           <SearchIcon size={14} className="shrink-0 text-muted" />
           <input
             ref={box}
+            autoFocus
             value={q}
             onChange={(e) => query(e.target.value)}
+            onBlur={() => !q.trim() && closeSearch()}
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.stopPropagation();
                 if (q) query("");
-                else box.current?.blur();
+                else closeSearch();
               } else if (e.key === "Enter" && matches[0]) {
                 const m = matches[0];
                 if (m.hits[0]) onJump(m.c.id, m.hits[0].at);
@@ -161,12 +170,13 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
             className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-faint"
           />
           {q && (
-            <button onClick={() => query("")} title="Clear (Esc)" className="text-muted hover:text-fg">
+            <button onMouseDown={(e) => e.preventDefault()} onClick={() => (query(""), box.current?.focus())} title="Clear (Esc)" className="text-muted hover:text-fg">
               <X size={14} />
             </button>
           )}
         </div>
       </div>
+      )}
 
       <div className="flex-1 overflow-y-auto px-3 pb-3">
         {listError && <p className="mb-2 rounded-md bg-err/10 px-2.5 py-2 font-mono text-xs break-words text-err">{listError}</p>}
