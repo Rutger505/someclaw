@@ -8,7 +8,7 @@ import { frameReset, limitedUntil, noteFrameReset, onUsage, planResume, pollUsag
 import { search } from "./search";
 import { previewText } from "../shared/attachments";
 import { keepSubagentEvent } from "../shared/subagent";
-import { errorText, grownIdle, rateLimited } from "../shared/frames";
+import { doneUsage, errorText, grownIdle, rateLimited } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
 import { keptChannels, OPEN_REFUSALS, reconnectDelay, refusalText, SEND_REFUSALS } from "../shared/channel";
 import {
@@ -160,6 +160,7 @@ function toConversation(id: string, s: GatewaySession | undefined): Conversation
     archived: id in state.archived,
     unread: !!s && status !== "running" && s.last_activity > (state.seen[id] ?? "") && !viewed(id),
     titleError: c?.titleError ?? null,
+    titleRuns: state.titleRuns[id] ?? [],
     resume: status === "waiting" ? resume : null,
     outbox: state.outbox[id] ?? null,
     scheduled: state.scheduled[id] ?? [],
@@ -250,6 +251,7 @@ function forgetIfRecreated(s: GatewaySession) {
     delete state.archived[id];
     delete state.titled[id];
     delete state.channelTitles[id];
+    delete state.titleRuns[id];
     delete state.previews[id];
     titleFailedAt.delete(id);
     const c = convs.get(id);
@@ -570,13 +572,8 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   if (done && !c.channel && h?.at(-1)?.role === "assistant") {
     // configured ref the turn started on; served ref/model differ on a fallback
     const ran = String(done.provider ?? "");
-    const provider = String(done.last_serving_provider_ref ?? done.provider_ref ?? ran);
-    const model = String(done.last_serving_model ?? done.model ?? "");
-    const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
-    const usage = Array.isArray(done.usage_by_provider) ? (done.usage_by_provider as Record<string, unknown>[]) : [];
-    const cached = usage.reduce<number | undefined>((sum, u) => (num(u.cached_input_tokens) === undefined ? sum : (sum ?? 0) + num(u.cached_input_tokens)!), undefined);
     const ms = c.startedAt && c.doneAt ? c.doneAt - c.startedAt : undefined;
-    appendTurn(c.id, { at: h.length - 1, provider, model, input: num(done.input_tokens), cached, output: num(done.output_tokens), ms, subInput: num(done.subagent_input_tokens), subOutput: num(done.subagent_output_tokens) });
+    appendTurn(c.id, { at: h.length - 1, ms, ...doneUsage(done) });
     const asked = c.upModel;
     if (asked && ran && ran !== asked) {
       status = "error";
@@ -1340,6 +1337,7 @@ function backfillTitles() {
 // Channel sessions: one thread per contact, so the title follows the latest topic. Retitled once activity settled.
 // Kept: renamed here (titled) or in the official dashboard after our last title. A name from before we tracked it is replaced.
 const CHANNEL_SETTLE_MS = 2 * 60_000;
+const TITLE_RUNS_KEPT = 20; // channel threads retitle forever: cap the per-conversation log
 function channelNeedsTitle(s: GatewaySession) {
   const t = state.channelTitles[s.session_id];
   if (t && s.name && s.name !== t.name) return false;
@@ -1352,14 +1350,16 @@ async function autoTitle(c: Conv, h: HistoryMessage[]) {
   if (state.titled[c.id] || (s?.name && !channel) || (channel && !channelNeedsTitle(s!)) || titling.has(c.id) || !state.token) return;
   titling.add(c.id);
   try {
-    const name = await generateTitle(state.token, c.id, h, channel);
-    if (name === null) {
+    const run = await generateTitle(state.token, c.id, h, channel);
+    if (run === null) {
       console.debug(`broker: auto-title ${c.id}: skipped, no user message yet`);
       c.titleError = null;
       titleFailedAt.set(c.id, Date.now()); // backfill: don't refetch history every tick
       return;
     }
+    const { name } = run;
     await api(state.token, `/api/sessions/${encodeURIComponent(c.id)}`, { method: "PUT", body: JSON.stringify({ name }) });
+    state.titleRuns[c.id] = [...(state.titleRuns[c.id] ?? []), run].slice(-TITLE_RUNS_KEPT);
     if (channel) state.channelTitles[c.id] = { at: s!.last_activity, name };
     else state.titled[c.id] = true;
     c.titleError = null;

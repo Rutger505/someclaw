@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { groupIssues } from "./todos";
+import { groupIssues, parseIssue } from "./todos";
 
 const hit = (repo: string, number: number, updatedAt: string, extra: Record<string, unknown> = {}) => ({
   repository: { name: repo.split("/")[1], nameWithOwner: repo },
@@ -45,4 +45,17 @@ test("groupIssues: limit hit, empty, bad shape", () => {
   expect(groupIssues([]).repos).toEqual([]);
   expect(() => groupIssues({ message: "nope" })).toThrow("expected an array");
   expect(() => groupIssues([{ number: 1 }])).toThrow("nameWithOwner");
+});
+
+test("parseIssue: normalizes gh issue view JSON", () => {
+  const d = parseIssue({
+    number: 3, title: "T", url: "u", state: "OPEN", createdAt: "2026-11-01T00:00:00Z", body: null,
+    labels: [{ name: "bug", color: "x" }, {}], author: { login: "Rutger505", name: "Rutger" },
+    comments: [{ author: { login: "x" }, createdAt: "c", body: "b", id: "1" }, { author: null }],
+  }, "Rutger505/a");
+  expect(d).toEqual({
+    repo: "Rutger505/a", number: 3, title: "T", url: "u", state: "OPEN", labels: ["bug"], author: "Rutger505",
+    createdAt: "2026-11-01T00:00:00Z", body: "", comments: [{ author: "x", createdAt: "c", body: "b" }, { author: "ghost", createdAt: "", body: "" }],
+  });
+  expect(() => parseIssue({ message: "nope" }, "R/a")).toThrow("expected an issue");
 });

@@ -1,6 +1,6 @@
 // someclaw's own state (the gateway has no archive/tool history). JSON files in SOMECLAW_STATE_DIR, written atomically.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import type { Draft, ForkRef, Outbox, Resume, Scheduled, ToolLog, TurnModel } from "../shared/protocol";
+import type { Draft, ForkRef, Outbox, Resume, Scheduled, TitleRun, ToolLog, TurnModel } from "../shared/protocol";
 
 const DIR = process.env.SOMECLAW_STATE_DIR ?? `${process.env.HOME}/.local/state/someclaw`;
 mkdirSync(`${DIR}/tools`, { recursive: true, mode: 0o700 });
@@ -30,6 +30,8 @@ export type State = {
   titled: Record<string, true>; // auto-title done, or renamed by hand: never auto-titled again
   /** Channel sessions are one long thread per contact: retitled on new activity. id -> last_activity + name at titling. */
   channelTitles: Record<string, { at: string; name: string }>;
+  /** Titler runs per conversation, last TITLE_RUNS_KEPT. */
+  titleRuns: Record<string, TitleRun[]>;
   previews: Record<string, string>; // first message of conversations started here
   resume: Record<string, Resume>; // rate-limited conversations the broker resumes itself
   outbox: Record<string, Outbox>; // messages sent one turn each after the running one
@@ -51,7 +53,7 @@ export type State = {
 };
 
 const FILE = `${DIR}/state.json`;
-export const state: State = { archived: {}, seen: {}, titled: {}, channelTitles: {}, previews: {}, created: {}, resume: {}, outbox: {}, scheduled: {}, models: {}, inflight: {}, drafts: {}, fresh: crypto.randomUUID(), token: null, ...read(FILE, {}) };
+export const state: State = { archived: {}, seen: {}, titled: {}, channelTitles: {}, titleRuns: {}, previews: {}, created: {}, resume: {}, outbox: {}, scheduled: {}, models: {}, inflight: {}, drafts: {}, fresh: crypto.randomUUID(), token: null, ...read(FILE, {}) };
 // Dropped features' keys in old state files.
 for (const k of ["queues", "paused", "unpinned", "unprocessed", "cron"]) delete (state as Record<string, unknown>)[k];
 

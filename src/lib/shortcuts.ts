@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 // Browser tabs keep Ctrl+1-9 for themselves: run someclaw as an app window (Chromium --app, Omarchy web app) for those.
 export type Action =
   | "open-n"
+  | "issue-n"
   | "new"
   | "next"
   | "prev"
@@ -15,13 +16,16 @@ export type Action =
   | "search"
   | "help";
 
-type Binding = { action: Action; keys: string; label: string; match: (e: KeyboardEvent) => boolean };
+type Key = Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "key" | "code">;
+type Binding = { action: Action; keys: string; label: string; match: (e: Key) => boolean };
 
-const ctrl = (e: KeyboardEvent) => (e.ctrlKey || e.metaKey) && !e.altKey;
-const bare = (e: KeyboardEvent) => !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+const ctrl = (e: Key) => (e.ctrlKey || e.metaKey) && !e.altKey;
+const bare = (e: Key) => !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
 
 export const KEYMAP: Binding[] = [
   { action: "open-n", keys: "Ctrl+1…9", label: "Open conversation 1-9", match: (e) => ctrl(e) && !e.shiftKey && /^Digit[1-9]$/.test(e.code) },
+  // e.code, not e.key: Shift+1 is "!" on US, "1"/"&" elsewhere; the physical key is the same everywhere.
+  { action: "issue-n", keys: "Ctrl+Shift+1…9", label: "New conversation about sidebar issue 1-9", match: (e) => ctrl(e) && e.shiftKey && /^Digit[1-9]$/.test(e.code) },
   { action: "new", keys: "Ctrl+O", label: "New conversation", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyO" },
   { action: "next", keys: "Ctrl+↓", label: "Next conversation", match: (e) => ctrl(e) && !e.shiftKey && e.key === "ArrowDown" },
   { action: "prev", keys: "Ctrl+↑", label: "Previous conversation", match: (e) => ctrl(e) && !e.shiftKey && e.key === "ArrowUp" },
@@ -33,6 +37,8 @@ export const KEYMAP: Binding[] = [
   { action: "search", keys: "Ctrl+K", label: "Search conversations (titles + messages)", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyK" },
   { action: "help", keys: "Ctrl+/", label: "Shortcuts", match: (e) => ctrl(e) && e.key === "/" },
 ];
+
+export const matchAction = (e: Key): Action | null => KEYMAP.find((x) => x.match(e))?.action ?? null;
 
 /** Composer keys, handled in the composer itself; listed here for the help overlay. */
 export const COMPOSER_KEYS = [
@@ -48,10 +54,10 @@ export function useShortcuts(handler: (action: Action, e: KeyboardEvent) => bool
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing) return;
-      const b = KEYMAP.find((x) => x.match(e));
+      const action = matchAction(e);
       // An open popover (model picker) closes on Esc itself; Esc then must not stop the turn.
-      if (b?.action === "abort" && document.querySelector("[data-popover-open]")) return;
-      if (!b || ref.current(b.action, e) === false) return;
+      if (action === "abort" && document.querySelector("[data-popover-open]")) return;
+      if (!action || ref.current(action, e) === false) return;
       e.preventDefault();
       e.stopPropagation();
     };

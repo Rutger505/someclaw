@@ -1,5 +1,5 @@
 // Gateway /ws/chat frames the broker and UI both interpret: error texts, what's retryable.
-import type { GatewayEvent } from "./protocol";
+import type { GatewayEvent, TurnModel } from "./protocol";
 
 /** Error frame as shown: `code: message`. turn_timeout (zeroclaw-patches 0014): the turn hit its wall clock. */
 export function errorText(m: GatewayEvent): string {
@@ -29,4 +29,20 @@ export function grownIdle(counts: Map<string, number>, sessions: { session_id: s
     if (before !== undefined && before !== s.message_count && !busy(s.session_id)) grown.push(s.session_id);
   }
   return grown;
+}
+
+/** Model + tokens of a done frame. Served ref/model differ from the configured one on a fallback. */
+export function doneUsage(done: GatewayEvent): Omit<TurnModel, "at" | "ms"> {
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+  const usage = Array.isArray(done.usage_by_provider) ? (done.usage_by_provider as Record<string, unknown>[]) : [];
+  const cached = usage.reduce<number | undefined>((sum, u) => (num(u.cached_input_tokens) === undefined ? sum : (sum ?? 0) + num(u.cached_input_tokens)!), undefined);
+  return {
+    provider: String(done.last_serving_provider_ref ?? done.provider_ref ?? done.provider ?? ""),
+    model: String(done.last_serving_model ?? done.model ?? ""),
+    input: num(done.input_tokens),
+    cached,
+    output: num(done.output_tokens),
+    subInput: num(done.subagent_input_tokens),
+    subOutput: num(done.subagent_output_tokens),
+  };
 }

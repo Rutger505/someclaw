@@ -1,7 +1,7 @@
-import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, CircleHelp, Clock, Copy, ListOrdered, Pencil, Send, Upload, CornerDownRight, GitBranch, ImagePlus, ListPlus, MessageCircle, PanelLeft, Paperclip, Pin, RotateCcw, Square, Terminal, X } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, CircleHelp, Clock, Copy, ListOrdered, Pencil, Send, Upload, CornerDownRight, GitBranch, ImagePlus, Info, ListPlus, MessageCircle, PanelLeft, Paperclip, Pin, RotateCcw, Square, Terminal, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { previewText, splitAttachments, withAttachments, type Attachment } from "../../shared/attachments";
-import type { ClientMsg, Conversation, Outbox, Resume, Scheduled, TurnModel, Usage } from "../../shared/protocol";
+import type { ClientMsg, Conversation, Outbox, Resume, Scheduled, TitleRun, TurnModel, Usage } from "../../shared/protocol";
 import { stamp, until, when } from "../lib/time";
 import type { Snapshot } from "../lib/broker";
 import { uploadFile } from "../lib/gateway";
@@ -263,6 +263,8 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             >
               {conv ? convTitle(conv) : <span className="text-muted">New conversation</span>}
             </span>
+            {/* ?.: IndexedDB cache from before titleRuns */}
+            {!!conv?.titleRuns?.length && <TitleInfo runs={conv.titleRuns} />}
             {channel && (
               <span className="flex shrink-0 items-center gap-1 rounded-md bg-elevated px-1.5 py-0.5 text-xs text-fg-2" title={`Messages go into the ${channel} thread; rocky's replies show here, not on ${channel}. Runs on the channel's model.`}>
                 <MessageCircle size={12} /> {channel}
@@ -692,6 +694,49 @@ function TurnInfo({ t }: { t: TurnModel }) {
     t.ms !== undefined && `Turn took ${dur(t.ms)} (send to done)`,
   ].filter(Boolean).join("\n");
   return <span className="shrink-0 whitespace-nowrap px-1.5 font-mono text-[11px] text-faint" title={title}>{parts.join(" · ")}</span>;
+}
+
+/** Info icon next to the header title: what the auto-titler (titler agent) spent naming this conversation. Click toggles (touch has no hover). */
+function TitleInfo({ runs }: { runs: TitleRun[] }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: Event) => {
+      if (e instanceof KeyboardEvent ? e.key === "Escape" : !box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", close);
+    document.addEventListener("keydown", close);
+    return () => (document.removeEventListener("pointerdown", close), document.removeEventListener("keydown", close));
+  }, [open]);
+  const sum = (k: "input" | "cached" | "output") => runs.reduce((n, r) => n + (r[k] ?? 0), 0);
+  const tokens = (r: { input?: number; cached?: number; output?: number }) =>
+    `${r.input !== undefined ? tok(r.input) : "?"} in${r.cached ? ` (${tok(r.cached)} cached)` : ""} · ${r.output !== undefined ? tok(r.output) : "?"} out`;
+  return (
+    <span ref={box} className="relative shrink-0">
+      <button onClick={() => setOpen(!open)} className="flex h-6 w-6 items-center justify-center rounded-md text-faint transition-colors hover:bg-elevated hover:text-fg" title="Auto-title cost">
+        <Info size={14} />
+      </button>
+      {open && (
+        <div className="absolute top-8 left-0 z-20 w-80 max-w-[calc(100vw-2rem)] rounded-lg border border-line bg-elevated p-3 text-xs shadow-lg">
+          <p className="mb-2 font-medium text-fg">
+            Auto-title · {runs.length} run{runs.length === 1 ? "" : "s"}
+            {runs.length > 1 && <span className="font-mono font-normal text-muted"> · total {tokens({ input: sum("input"), cached: sum("cached"), output: sum("output") })}</span>}
+          </p>
+          <ul className="flex max-h-72 flex-col gap-2 overflow-y-auto">
+            {[...runs].reverse().map((r) => (
+              <li key={r.at} className="min-w-0">
+                <p className="truncate text-fg-2" title={r.name}>“{r.name}”</p>
+                <p className="font-mono text-[11px] text-faint" title={new Date(r.at).toLocaleString()}>
+                  {stamp(new Date(r.at))} · {r.model || r.provider || "?"} · {tokens(r)}{r.ms !== undefined ? ` · ${dur(r.ms)}` : ""}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </span>
+  );
 }
 
 /** Under a message, on hover (always on touch): copy its full text, reset the conversation to it (asks first), send time, turn info. One line, scrolls sideways when too wide (phone). */

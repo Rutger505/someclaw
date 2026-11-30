@@ -75,6 +75,8 @@ export type Conversation = {
   unread: boolean;
   /** Last auto-title failure (e.g. no titler agent); retried after the next turn. */
   titleError: string | null;
+  /** Auto-title runs (titler agent) that named this conversation, oldest first; channel threads get one per retitle. */
+  titleRuns: TitleRun[];
   /** Set while status is "waiting". */
   resume: Resume | null;
   outbox: Outbox | null;
@@ -114,6 +116,8 @@ export type ToolLog = { at: number; events: GatewayEvent[] };
 
 /** Model that answered history[at], from the turn's done frame. provider: serving provider ref (e.g. anthropic.opus).
  * Tokens summed over the turn's model calls (input includes cached); ms: send to done. Absent in turns saved before. */
+/** One titler turn: when, the title it produced, its model + tokens (from the done frame). */
+export type TitleRun = Omit<TurnModel, "at"> & { at: string; name: string };
 export type TurnModel = { at: number; provider: string; model: string; input?: number; cached?: number; output?: number; ms?: number; subInput?: number; subOutput?: number };
 
 /** A configured provider profile (providers.models.<family>.<alias>). ref = "<family>.<alias>". */
