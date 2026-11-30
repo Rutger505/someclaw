@@ -9,6 +9,7 @@ import { frameReset, limitedUntil, noteFrameReset, onUsage, planResume, pollUsag
 import { search } from "./search";
 import { previewText } from "../shared/attachments";
 import { keepSubagentEvent } from "../shared/subagent";
+import { errorText, rateLimited } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
 import {
   RESUME_TEXT,
@@ -413,8 +414,9 @@ function onFrame(c: Conv, m: GatewayEvent) {
   else if (m.type === "error") {
     // raw frame, so rate-limit/quota errors can be matched on later (journalctl --user -u someclaw | grep gateway-error)
     console.error(`broker: gateway-error ${c.id}: ${JSON.stringify(m)}`);
-    const error = String(m.message ?? JSON.stringify(m));
-    const limited = /rate.?limit/i.test(`${m.code ?? ""} ${error}`);
+    const error = errorText(m);
+    // turn_timeout (zeroclaw-patches 0014): ZeroClaw cancelled it at its wall clock, never auto-resumed
+    const limited = rateLimited(m);
     const reset = limited ? frameReset(m as LimitFrame) : null;
     if (reset) noteFrameReset(reset);
     finish(c, "error", error).then(() => {

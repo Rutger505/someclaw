@@ -1,4 +1,5 @@
 import { assistantParts, parseHandoff, parseResume, toolResult, type CronRun, type ForkRef, type GatewayEvent, type Handoff, type LoadedSkill, type TurnModel } from "../../shared/protocol";
+import { errorText } from "../../shared/frames";
 import type { Snapshot } from "./broker";
 
 /** Steps of a spawn_subagent call (subagent_event frames). ended: subagent_end seen; truncated: broker hit its limit. */
@@ -95,7 +96,7 @@ function addEvent(items: Item[], e: GatewayEvent, live: boolean) {
       addSubagentEvent(items, e);
       break;
     case "error":
-      items.push({ kind: "meta", text: `error: ${String(e.message ?? JSON.stringify(e))}`, error: true });
+      items.push({ kind: "meta", text: `error: ${errorText(e)}`, error: true });
       break;
     case "aborted":
       items.push({ kind: "meta", text: "aborted", error: true });
