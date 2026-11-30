@@ -1,4 +1,4 @@
-import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, CircleHelp, Clock, Copy, ListOrdered, Pencil, Send, Upload, CornerDownRight, GitBranch, ImagePlus, Info, ListPlus, MessageCircle, PanelLeft, Paperclip, Pin, RotateCcw, Square, Terminal, X } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, CircleDot, ExternalLink, Loader, CircleHelp, Clock, Copy, ListOrdered, Pencil, Send, Upload, CornerDownRight, GitBranch, ImagePlus, Info, ListPlus, MessageCircle, PanelLeft, Paperclip, Pin, RotateCcw, Square, Terminal, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { previewText, splitAttachments, withAttachments, type Attachment } from "../../shared/attachments";
 import type { ClientMsg, Conversation, Outbox, Resume, Scheduled, TitleRun, TurnModel, Usage } from "../../shared/protocol";
@@ -13,6 +13,8 @@ import { ModelSelector } from "./ModelSelector";
 import { clipboardFiles, Editor, type EditorHandle } from "./Editor";
 import { AttachmentChip } from "./Attachments";
 import { editDraft, editDraftElsewhere, getDraft, onDraft } from "../lib/drafts";
+import type { IssueState } from "../lib/todos";
+import { withIssue, type IssueRef } from "../../shared/todos";
 
 /** stop: stops the running turn; its outbox (messages after it) goes back into the composer. */
 export type ChatHandle = { focus: () => void; rename: () => void; stop: () => void };
@@ -33,6 +35,9 @@ type Props = {
   jump: { at: number; n: number } | null;
   /** Files were dropped anywhere on the page (into this composer). */
   onDropped: () => void;
+  /** New conversation from a sidebar issue: its full text goes before the first message. */
+  issue: (IssueState & { ref: IssueRef }) | null;
+  onIssueRemove: () => void;
 };
 
 /** One content width for messages and composer, so their edges line up. */
@@ -44,7 +49,7 @@ type Pending = { key: string; name: string; image: boolean; local?: File; file?:
 const synced = (file: Attachment): Pending => ({ key: file.path, name: file.name, image: file.image, file });
 const uploaded = (fs: Pending[]) => fs.flatMap((f) => (f.file ? [f.file] : []));
 
-export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, send, deliver, onDraft: onDraftEmpty, onToggleSidebar, onSent, usage, jump, onDropped }, ref) {
+export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, send, deliver, onDraft: onDraftEmpty, onToggleSidebar, onSent, usage, jump, onDropped, issue, onIssueRemove }, ref) {
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<Pending[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -170,7 +175,8 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
 
   const uploading = files.some((f) => !f.file && !f.error);
   const failed = files.some((f) => f.error);
-  const canSend = !!id && (!!draft.trim() || files.length > 0) && !uploading && !failed; // id: new-conversation slot known
+  // id: new-conversation slot known. An attached issue must be loaded: never sent without its text.
+  const canSend = !!id && (!!draft.trim() || files.length > 0 || !!issue) && !uploading && !failed && (!issue || !!issue.detail);
 
   const addFiles = (list: FileList | File[]) => {
     for (const f of Array.from(list)) {
@@ -204,7 +210,8 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
    * goes out after this turn as its own turn. window: at that usage window's next reset. */
   const submit = (opt: { window?: string; after?: boolean } = {}) => {
     if (!canSend) return;
-    const kept = { id, draft: draft.trim(), files };
+    // Issue context goes in as text; a failed send gives it back into the draft, so nothing is lost.
+    const kept = { id, draft: issue?.detail ? withIssue(issue.detail, draft) : draft.trim(), files };
     const text = withAttachments(kept.draft, files.map((f) => f.file!));
     setScheduling(false);
     setDraft("");
@@ -362,6 +369,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
           submit();
         }}
       >
+          {issue && <IssueCard issue={issue} onRemove={onIssueRemove} />}
           <div className={`rounded-2xl border bg-surface shadow-lg shadow-black/20 transition-colors focus-within:border-accent-dim ${dragging ? "border-accent" : "border-line-strong"}`}>
             {files.length > 0 && (
               <div className="flex flex-wrap gap-1.5 px-3 pt-3">
@@ -974,6 +982,43 @@ function Empty() {
       </span>
       <p className="text-lg font-medium">What's up?</p>
       <p className="text-sm text-muted">New conversation with rocky</p>
+    </div>
+  );
+}
+
+/** The issue a new conversation starts from: loading / ready / the fetch error (sending waits until it's loaded). */
+function IssueCard({ issue, onRemove }: { issue: IssueState & { ref: IssueRef }; onRemove: () => void }) {
+  const { ref, detail, error, loading, retry } = issue;
+  return (
+    <div className={`mb-2 flex items-start gap-2 rounded-xl border bg-surface px-3 py-2 text-sm ${error ? "border-err/30" : "border-line-strong"}`}>
+      <CircleDot size={15} className={`mt-0.5 shrink-0 ${error ? "text-err" : "text-ok"}`} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <span className="shrink-0 font-mono text-xs text-muted">{ref.repo}#{ref.number}</span>
+          <span className="min-w-0 truncate text-fg" title={ref.title}>{ref.title}</span>
+        </div>
+        {error ? (
+          <p className="mt-0.5 font-mono text-xs break-words text-err">
+            {error.message}{" "}
+            <button type="button" onClick={retry} className="underline hover:text-fg">retry</button>
+          </p>
+        ) : (
+          <p className="text-xs text-faint">
+            {detail
+              ? `goes before your first message: body + ${detail.comments.length} comment${detail.comments.length === 1 ? "" : "s"}`
+              : loading
+                ? "loading issue + comments…"
+                : ""}
+          </p>
+        )}
+      </div>
+      {loading && <Loader size={14} className="mt-0.5 shrink-0 animate-spin text-muted" />}
+      <a href={ref.url} target="_blank" rel="noreferrer" title="Open on GitHub" className="grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-elevated hover:text-fg">
+        <ExternalLink size={14} />
+      </a>
+      <button type="button" onClick={onRemove} title="Remove issue" className="grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-elevated hover:text-fg">
+        <X size={14} />
+      </button>
     </div>
   );
 }

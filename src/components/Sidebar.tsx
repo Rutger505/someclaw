@@ -1,9 +1,12 @@
-import { Archive, ArchiveRestore, CalendarClock, ChevronRight, ListOrdered, CircleAlert, Clock, ExternalLink, Keyboard, ListTodo, Loader, MessageCircle, Plus, Search as SearchIcon, X } from "lucide-react";
+import { Archive, ArchiveRestore, CalendarClock, ChevronRight, ListOrdered, CircleAlert, Clock, ExternalLink, Keyboard, Loader, MessageCircle, Plus, RefreshCw, Search as SearchIcon, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useReducer, useRef, useState } from "react";
 import type { Conversation, SearchHit, Usage } from "../../shared/protocol";
-import { DASHBOARD_URL, TODOS } from "../App";
+import type { IssueRef } from "../../shared/todos";
+import { DASHBOARD_URL } from "../App";
 import type { Link, Search } from "../lib/broker";
-import { until, when } from "../lib/time";
+import { HttpError } from "../lib/gateway";
+import { ago, until, when } from "../lib/time";
+import type { useTodos } from "../lib/todos";
 
 // Real links so Ctrl/Cmd/Shift/middle-click open a new tab/window natively; a plain click stays in-app.
 const inApp = (fn: () => void) => (e: React.MouseEvent) => {
@@ -84,15 +87,18 @@ type Props = {
   onNew: () => void;
   onArchive: (id: string, archived: boolean) => void;
   onHelp: () => void;
-  todosOpen: boolean;
-  onTodos: () => void;
+  todos: ReturnType<typeof useTodos>;
+  /** Issue attached to the open new conversation (highlighted). */
+  issueOpen: IssueRef | null;
+  onIssue: (ref: IssueRef) => void;
 };
 
-export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage, found, onSearch, onJump, list, listError, link, openId, onOpen, onNew, onArchive, onHelp, todosOpen, onTodos }, ref) {
+export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage, found, onSearch, onJump, list, listError, link, openId, onOpen, onNew, onArchive, onHelp, todos, issueOpen, onIssue }, ref) {
   const [showArchived, setShowArchived] = useState(false);
   const [q, setQ] = useState("");
   const box = useRef<HTMLInputElement>(null);
-  useImperativeHandle(ref, () => ({ search: () => (box.current?.focus(), box.current?.select()) }));
+  const focusSearch = () => (box.current?.focus(), box.current?.select());
+  useImperativeHandle(ref, () => ({ search: focusSearch }));
   const active = list?.filter((c) => !c.archived) ?? [];
   const archived = list?.filter((c) => c.archived) ?? [];
   const query = (v: string) => (setQ(v), onSearch(v));
@@ -113,26 +119,23 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
         />
       </div>
 
-      <div className="px-3 pb-3">
+      <div className="flex gap-1 px-3 pb-2">
+        <button
+          onClick={focusSearch}
+          title="Search conversations (Ctrl+K)"
+          className="flex h-9 shrink-0 items-center gap-1.5 rounded-md border border-line-strong px-2 text-[13px] text-fg-2 transition-colors hover:border-accent-dim hover:bg-accent-glow hover:text-accent-light"
+        >
+          <SearchIcon size={16} className="shrink-0" />
+          <span className="truncate">Search</span>
+        </button>
         <a
           href={location.pathname}
           onClick={inApp(onNew)}
-          className="group flex h-9 w-full items-center gap-2 rounded-md border border-line-strong px-3 text-sm text-fg-2 transition-colors hover:border-accent-dim hover:bg-accent-glow hover:text-accent-light"
+          title="New conversation (Ctrl+O)"
+          className="flex h-9 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-line-strong px-2 text-[13px] text-fg-2 transition-colors hover:border-accent-dim hover:bg-accent-glow hover:text-accent-light"
         >
-          <Plus size={16} />
-          <span>New conversation</span>
-          <Kbd className="ml-auto opacity-0 transition-opacity group-hover:opacity-100">Ctrl O</Kbd>
-        </a>
-        <a
-          href={`#${TODOS}`}
-          onClick={inApp(onTodos)}
-          className={`relative mt-1 flex h-9 w-full items-center gap-2 rounded-md px-3 text-sm transition-colors ${
-            todosOpen ? "bg-elevated text-fg" : "text-fg-2 hover:bg-elevated/60 hover:text-fg"
-          }`}
-        >
-          {todosOpen && <span className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-accent" />}
-          <ListTodo size={16} />
-          <span>Todos</span>
+          <Plus size={16} className="shrink-0" />
+          <span className="truncate">New conversation</span>
         </a>
       </div>
 
@@ -157,12 +160,10 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
             placeholder="Search titles + messages"
             className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-faint"
           />
-          {q ? (
+          {q && (
             <button onClick={() => query("")} title="Clear (Esc)" className="text-muted hover:text-fg">
               <X size={14} />
             </button>
-          ) : (
-            <Kbd>Ctrl K</Kbd>
           )}
         </div>
       </div>
@@ -179,6 +180,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
             <Row key={c.id} c={c} n={i < 9 ? i + 1 : null} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />
           ))}
         </div>
+        <Issues todos={todos} open={issueOpen} onIssue={onIssue} />
         {archived.length > 0 && (
           <>
             <button
@@ -324,6 +326,61 @@ function UsagePanel({ usage }: { usage: Usage }) {
       )}
       {usage.error && <p className="font-mono text-[11px] break-words text-err">usage: {usage.error}</p>}
     </div>
+  );
+}
+
+/** Open GitHub issues per repo, one line each; position 1-9 across the section = Ctrl+Shift+1-9. */
+function Issues({ todos: { todos, stale, loading, error, refresh }, open, onIssue }: { todos: ReturnType<typeof useTodos>; open: IssueRef | null; onIssue: (ref: IssueRef) => void }) {
+  let n = 0;
+  return (
+    <section className="mt-4">
+      <div className="mb-1 flex items-center gap-1 px-2.5 text-xs font-medium text-muted">
+        <span>Issues</span>
+        {todos && <span className="text-faint">{todos.total}{todos.truncated ? "+" : ""}</span>}
+        <button
+          onClick={refresh}
+          disabled={loading}
+          title={`Refresh (skips the server's 1 min cache)${todos ? `\ngh search ran ${when(todos.at)} (${ago(todos.at)})${stale ? ", cached copy" : ""}` : ""}`}
+          className="ml-auto grid size-6 place-items-center rounded text-faint transition-colors hover:bg-elevated hover:text-fg disabled:opacity-60"
+        >
+          <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
+        </button>
+      </div>
+      {error && (
+        <p className="mb-1 px-2.5 font-mono text-[11px] break-words text-err">
+          {error instanceof HttpError ? "" : "request failed: "}
+          {error.message}
+        </p>
+      )}
+      {!todos && loading && <p className="px-2.5 text-xs text-faint">Loading…</p>}
+      {todos && todos.repos.length === 0 && <p className="px-2.5 text-xs text-faint">No open issues.</p>}
+      {todos?.truncated && <p className="px-2.5 text-[11px] text-warn">First {todos.total} only: gh search limit</p>}
+      {todos?.repos.map((r) => (
+        <div key={r.repo} className="mb-1">
+          <p className="truncate px-2.5 pt-1 text-[11px] text-faint" title={r.repo}>{r.repo.split("/")[1]}</p>
+          {r.issues.map((i) => {
+            const k = ++n <= 9 ? n : null;
+            const ref = { repo: r.repo, number: i.number, title: i.title, url: i.url };
+            const isOpen = open?.repo === r.repo && open.number === i.number;
+            return (
+              <a
+                key={i.number}
+                href={i.url}
+                onClick={inApp(() => onIssue(ref))}
+                title={`${r.repo}#${i.number}: ${i.title}${i.labels.length ? `\n${i.labels.map((l) => l.name).join(", ")}` : ""}\nclick: new conversation about it${k ? ` (Ctrl+Shift+${k})` : ""} · Ctrl+click: GitHub`}
+                className={`relative flex h-7 items-center gap-2 rounded-md px-2.5 text-[13px] transition-colors ${
+                  isOpen ? "bg-elevated text-fg" : "text-fg-2 hover:bg-elevated/60 hover:text-fg"
+                }`}
+              >
+                {isOpen && <span className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-accent" />}
+                <span className="w-4 shrink-0 font-mono text-[10px] text-faint">{k && `#${k}`}</span>
+                <span className="min-w-0 flex-1 truncate">{i.title}</span>
+              </a>
+            );
+          })}
+        </div>
+      ))}
+    </section>
   );
 }
 

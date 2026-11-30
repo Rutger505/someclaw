@@ -59,7 +59,6 @@ async function gh(argv: string[], what: string): Promise<{ out: string; ms: numb
   const ms = Math.round(performance.now() - started);
   if (timedOut) throw new GhError(504, `${what}: timed out after ${TIMEOUT_MS / 1000} s`);
   if (code !== 0) throw new GhError(502, `${what}: exit ${code}: ${err.trim() || "(no stderr)"}`);
-  console.debug(`todos: ${what} took ${ms} ms`);
   return { out, ms };
 }
 
