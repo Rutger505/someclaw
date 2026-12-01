@@ -3,7 +3,7 @@
 Custom ZeroClaw web UI, always agent `rocky`. Architecture, install, deploy internals: README.md.
 
 ## Rules
-- **Main only**: commit + push straight to `main`, no PRs, branches or worktrees.
+- **Merge to main**: no PRs, never commit on `main` itself: branch in a worktree `../someclaw-<name>`, commit there, then in the main checkout `git pull --ff-only && git merge --no-ff <branch> && git push`.
 - **Never edit the live checkout** (`~/.local/share/someclaw`): a dirty tree there stops updates. Work in a separate clone (`~/Source/someclaw`).
 - **Stack**: React + TypeScript + Tailwind in `src/`, bundled by Bun (`build.ts`, no Vite) into `dist/`. `server.ts` serves `dist/`, proxies the gateway REST API and runs the broker (`server/`), which owns all gateway chat sockets; browser protocol in `shared/protocol.ts`.
 - **Styling**: Tailwind classes only; `src/styles.css` holds just the `@theme` tokens (ZeroClaw palette, Inter/JetBrains Mono, radius scale) + base. Icons: lucide-react. Messages and composer share one column width. No hand-written CSS, no ad-hoc hex values.
@@ -22,7 +22,7 @@ Custom ZeroClaw web UI, always agent `rocky`. Architecture, install, deploy inte
 - Rate limit without a real limit: `SOMECLAW_USAGE_FILE=<fake usage json>` on the dev server; the poll caches, restart dev after editing it. "Send now" at a full window only shows with extra usage available. Auto-resume of a rate-limited turn: reset from the 429 frame's `reset_at` (zeroclaw-patches 0012), else the usage endpoint, else 5 min; max 3 attempts.
 
 ## Deploy
-- Commit, then `bin/deploy` (~3 s): pushes main, runs `someclaw-update.service` now, checks live checkout + service. The 1-min timer only catches pushes made elsewhere.
+- Merge into main (main checkout), then `bin/deploy` (~3 s): pushes main, runs `someclaw-update.service` now, checks live checkout + service. The 1-min timer only catches pushes made elsewhere.
 - **UI-only** (`src/`, deps): no restart; open pages get the new version over SSE (`/someclaw/events`) and reload when idle.
 - **Server code** (`server.ts`, `server/`, `shared/`) or unit changes restart the service. Safe mid-turn, deploy right away (also from inside a turn): the gateway keeps running the turn and the broker reattaches (`attach`, zeroclaw-patches 0004; steering + answers work attached). ZeroClaw restarts: ZeroClaw resumes the turn itself (zeroclaw-patches 0013), the broker reattaches; never resend or forward steers from someclaw.
 - Logs: `journalctl --user -u someclaw`, `journalctl --user -u someclaw-update`. Revert = `git revert` + push.
