@@ -702,10 +702,10 @@ function SentAt({ iso }: { iso: string }) {
   return <span className="shrink-0 px-1.5 text-[11px] text-faint" title={d.toLocaleString()}>{stamp(d)}</span>;
 }
 
-/** Model · tokens · duration of a reply's turn, in the hover bar. */
+/** Model · tokens (cached) · duration of a reply's turn, in the hover bar; provider only in the tooltip. */
 function TurnInfo({ t }: { t: TurnModel }) {
-  const parts = [`${t.provider} · ${t.model}`];
-  if (t.input !== undefined && t.output !== undefined) parts.push(`${tok(t.input)} in · ${tok(t.output)} out`);
+  const parts = [t.model];
+  if (t.input !== undefined && t.output !== undefined) parts.push(`${tok(t.input)} in${t.cached ? ` (${tok(t.cached)} cached)` : ""} · ${tok(t.output)} out`);
   if (t.ms !== undefined) parts.push(dur(t.ms));
   const title = [
     `Model: ${t.provider} · ${t.model}`,
