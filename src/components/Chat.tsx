@@ -179,8 +179,9 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
 
   const uploading = files.some((f) => !f.file && !f.error);
   const failed = files.some((f) => f.error);
-  // id: new-conversation slot known. An attached issue must be loaded: never sent without its text.
-  const canSend = !!id && (!!draft.trim() || files.length > 0 || !!issue) && !uploading && !failed && (!issue || !!issue.detail);
+  // id: new-conversation slot known. An attached issue must be loaded: never sent without its text, nor with the cached
+  // copy while the fresh one is still coming (cached only once that failed: the error shows).
+  const canSend = !!id && (!!draft.trim() || files.length > 0 || !!issue) && !uploading && !failed && (!issue || (!!issue.detail && !(issue.stale && issue.loading)));
 
   const addFiles = (list: FileList | File[]) => {
     for (const f of Array.from(list)) {

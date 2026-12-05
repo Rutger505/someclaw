@@ -8,8 +8,11 @@ import { Markdown } from "./Markdown";
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
-/** The issue's page: `state` is useIssue's; `fallback` (the markdown a message carried) shows when the fetch failed. */
-export function IssueView({ issue, state: { detail, error, loading, retry }, fallback, onRemove }: { issue: IssueRef; state: IssueState; fallback?: string; onRemove?: () => void }) {
+/**
+ * The issue's page: `state` is useIssue's (cached copy first, small "refreshing" while the fresh one loads); `fallback`
+ * (the markdown a message carried) shows when the fetch failed and nothing was cached.
+ */
+export function IssueView({ issue, state: { detail, stale, error, loading, retry }, fallback, onRemove }: { issue: IssueRef; state: IssueState; fallback?: string; onRemove?: () => void }) {
   const title = detail?.title ?? issue.title;
   return (
     <article className="@container flex w-full flex-col gap-4">
@@ -36,15 +39,18 @@ export function IssueView({ issue, state: { detail, error, loading, retry }, fal
             </span>
           )}
           {loading && (
-            <span className="flex items-center gap-1.5 text-xs">
-              <Loader size={13} className="animate-spin" /> loading issue + comments…
+            <span className="flex items-center gap-1.5 text-xs" title={detail ? "Showing the cached copy, fetching the current one" : undefined}>
+              <Loader size={13} className="animate-spin" /> {detail ? "refreshing…" : "loading issue + comments…"}
             </span>
           )}
         </div>
       </header>
       {error && (
         <div className="flex items-start gap-2 rounded-xl border border-err/30 bg-err/[0.06] px-3 py-2 text-sm">
-          <p className="min-w-0 flex-1 font-mono text-xs break-words text-err">{error.message}</p>
+          <p className="min-w-0 flex-1 font-mono text-xs break-words text-err">
+            {stale && <span className="mr-1 font-sans text-muted">showing the cached copy:</span>}
+            {error.message}
+          </p>
           <button type="button" onClick={retry} disabled={loading} className="flex h-6 shrink-0 items-center gap-1 rounded px-1.5 text-xs text-fg-2 hover:bg-elevated hover:text-fg disabled:opacity-60">
             <RotateCcw size={12} /> retry
           </button>
@@ -151,7 +157,7 @@ export function IssueChip({ mark, open, onToggle }: { mark: IssueMark; open: boo
   );
 }
 
-/** Expanded chip: the issue fetched fresh (useIssue), the markdown the message carried when that fails. */
+/** Expanded chip: the issue (useIssue: cached, then fresh), the markdown the message carried when that fails uncached. */
 export function IssueDetails({ mark }: { mark: IssueMark }) {
   const ref: IssueRef = { repo: mark.repo, number: mark.number, title: mark.title, url: mark.url };
   const state = useIssue(ref);
