@@ -28,6 +28,15 @@ describe("cacheState", () => {
     ];
     expect(cacheState(items, [older, turn], 3600)).toEqual({ expires: at + 3_600_000, tokens: 130_000 });
   });
+  test("running turn: cache warm, no state", () => {
+    const items: Item[] = [{ kind: "agent", text: "old", at: 1, sent }, { kind: "user", text: "go", sent }, { kind: "agent", text: "stream", live: true }];
+    expect(cacheState(items, [], 300)).toBeNull();
+  });
+  test("message sent after the last reply within TTL: no state", () => {
+    const now = new Date().toISOString();
+    const items: Item[] = [{ kind: "agent", text: "old", at: 1, sent }, { kind: "user", text: "go", sent: now }];
+    expect(cacheState(items, [], 3600)).toBeNull();
+  });
   test("reply without own turn info falls back to the latest turn with tokens", () => {
     const items: Item[] = [{ kind: "agent", text: "from whatsapp", at: 5, sent }];
     const turns = [

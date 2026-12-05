@@ -74,3 +74,8 @@ test("turn_timeout error frame: real error with its budget", () => {
   const items = buildItems(snap({ turn: [{ type: "user", content: "go" }, { type: "error", code: "turn_timeout", budget_secs: 600 }] }));
   expect(items.at(-1)).toEqual({ kind: "meta", text: "error: turn_timeout: turn hit the 600 s wall clock", error: true });
 });
+
+test("streamed reply gets the done frame's time", () => {
+  const s = { history: [], tools: [], turns: [], turn: [{ type: "chunk", content: "hey" }, { type: "done", time: "2026-12-05T23:00:00Z" }] } as unknown as Snapshot;
+  expect(buildItems(s).at(-1)).toMatchObject({ kind: "agent", text: "hey", sent: "2026-12-05T23:00:00Z" });
+});

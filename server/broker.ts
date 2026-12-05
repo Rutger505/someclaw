@@ -487,6 +487,8 @@ function onFrame(c: Conv, m: GatewayEvent) {
     }
     m = kept;
   }
+  // done carries no time: stamp it so the client knows when the turn's last model call ended (prompt-cache expiry)
+  if (m.type === "done" && typeof m.time !== "string") m = { ...m, time: new Date().toISOString() };
   record(c, m);
   if (STEP_TYPES.has(m.type)) {
     c.tools.push(m);
