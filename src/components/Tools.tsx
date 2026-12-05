@@ -110,6 +110,8 @@ function ToolLine({ t, live, onClick }: { t: Tool; live: boolean; onClick: () =>
 
 function ToolDetails({ t, live, focused }: { t: Tool; live: boolean; focused: boolean }) {
   const ref = useRef<HTMLDetailsElement>(null);
+  // Body only in the DOM while open: closed <details> content (content-visibility: hidden) still ends up in copied selections.
+  const [open, setOpen] = useState(false);
   useEffect(() => {
     if (!focused || !ref.current) return;
     ref.current.open = true;
@@ -117,16 +119,18 @@ function ToolDetails({ t, live, focused }: { t: Tool; live: boolean; focused: bo
   }, [focused]);
 
   return (
-    <details ref={ref} className="group">
+    <details ref={ref} className="group" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary className="-mx-2 flex h-6 cursor-pointer list-none items-center gap-2 rounded-md px-2 text-fg-2 hover:bg-elevated hover:text-fg">
         <Status t={t} live={live} />
         <span className="shrink-0 text-accent-light">{t.name}</span>
         <span className="truncate text-faint">{brief(t.args)}</span>
       </summary>
-      <pre className="my-1 max-h-80 overflow-auto whitespace-pre-wrap rounded-md bg-code px-3 py-2 text-fg-2">
-        {JSON.stringify(t.args, null, 2)}
-        {t.output !== undefined && `\n\n← ${t.output}`}
-      </pre>
+      {open && (
+        <pre className="my-1 max-h-80 overflow-auto whitespace-pre-wrap rounded-md bg-code px-3 py-2 text-fg-2">
+          {JSON.stringify(t.args, null, 2)}
+          {t.output !== undefined && `\n\n← ${t.output}`}
+        </pre>
+      )}
     </details>
   );
 }
