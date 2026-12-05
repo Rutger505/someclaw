@@ -27,7 +27,7 @@ test("error text: code + message, message only, raw frame", () => {
 });
 
 describe("doneUsage", () => {
-  test("sums cached over providers, keeps the last call's input", () => {
+  test("sums cached + written over providers, keeps the last call's input", () => {
     const u = doneUsage({
       type: "done",
       provider_ref: "anthropic.opus",
@@ -35,11 +35,11 @@ describe("doneUsage", () => {
       input_tokens: 300,
       output_tokens: 20,
       last_input_tokens: 120,
-      usage_by_provider: [{ cached_input_tokens: 100 }, { cached_input_tokens: 50 }],
+      usage_by_provider: [{ cached_input_tokens: 100, cache_creation_input_tokens: 30 }, { cached_input_tokens: 50, cache_creation_input_tokens: 0 }],
     });
-    expect(u).toMatchObject({ provider: "anthropic.opus", model: "claude", input: 300, cached: 150, last: 120, output: 20 });
+    expect(u).toMatchObject({ provider: "anthropic.opus", model: "claude", input: 300, cached: 150, written: 30, last: 120, output: 20 });
   });
   test("missing usage stays undefined (old ZeroClaw / channel turns)", () => {
-    expect(doneUsage({ type: "done" })).toMatchObject({ input: undefined, cached: undefined, last: undefined });
+    expect(doneUsage({ type: "done" })).toMatchObject({ input: undefined, cached: undefined, written: undefined, last: undefined });
   });
 });

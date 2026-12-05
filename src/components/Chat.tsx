@@ -762,12 +762,14 @@ function SentAt({ iso }: { iso: string }) {
   return <span className="shrink-0 px-1.5 text-[11px] text-faint" title={d.toLocaleString()}>{stamp(d)}</span>;
 }
 
-/** Model · tokens (cached, or a red no-cache note) · duration of a reply's turn, in the hover bar; provider only in the tooltip. */
+/** Model · tokens (cached, or a red no-cache note; cache writes when any) · duration of a reply's turn, in the hover bar; provider only in the tooltip. */
 function TurnInfo({ t }: { t: TurnModel }) {
   const tokens = t.input !== undefined && t.output !== undefined;
+  const written = t.written ? `, ${tok(t.written)} written` : "";
   const title = [
     `Model: ${t.provider} · ${t.model}`,
     t.input !== undefined && `Input: ${t.input.toLocaleString()} tokens, summed over every model call this turn${t.cached !== undefined ? ` (${t.cached.toLocaleString()} cached)` : ""}`,
+    t.written !== undefined && `Cache writes: ${t.written.toLocaleString()} tokens written to the prompt cache this turn`,
     t.last !== undefined && `Last model call: ${t.last.toLocaleString()} input tokens (what the next turn re-sends)`,
     t.output !== undefined && `Output: ${t.output.toLocaleString()} tokens`,
     (t.subInput !== undefined || t.subOutput !== undefined) && `Of which subagents: ${(t.subInput ?? 0).toLocaleString()} in · ${(t.subOutput ?? 0).toLocaleString()} out`,
@@ -779,7 +781,7 @@ function TurnInfo({ t }: { t: TurnModel }) {
       {tokens && (
         <>
           {` · ${tok(t.input!)} in `}
-          {t.cached ? `(${tok(t.cached)} cached)` : <span className="text-err-light">(no cached tokens)</span>}
+          {t.cached ? `(${tok(t.cached)} cached${written})` : <span className="text-err-light">(no cached tokens{written})</span>}
           {` · ${tok(t.output!)} out`}
         </>
       )}
