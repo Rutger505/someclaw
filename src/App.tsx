@@ -128,12 +128,14 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
         return;
       case "rename":
         return chat.current?.rename();
+      case "close":
+        if (!help) return false; // popovers, rename field, search handle their own Esc
+        return setHelp(false);
       case "abort":
-        if (help) return setHelp(false);
-        if (document.activeElement instanceof HTMLInputElement) return false; // rename field handles its own Esc
-        if (conv?.status !== "running" && conv?.status !== "waiting") return false;
+        // always consumed (Firefox would open its History menu), also when there's nothing to stop
+        if (conv?.status !== "running" && conv?.status !== "waiting") return;
         // queued messages: only the card's cancel drops them (and puts them back in the composer)
-        if (conv.status === "waiting" && conv.resume?.queued?.length) return false;
+        if (conv.status === "waiting" && conv.resume?.queued?.length) return;
         // running: Chat's stop also puts the outbox back into the composer
         if (conv.status === "running" && chat.current) return chat.current.stop();
         return send({ type: "abort", id: openId });

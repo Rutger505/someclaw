@@ -134,7 +134,6 @@ export function ModelSelector({ value, onChange }: { value: string | null; onCha
         <div
           ref={listRef}
           role="listbox"
-          data-popover-open
           className="absolute top-full right-0 z-40 mt-1.5 max-h-[min(28rem,70vh)] w-72 overflow-y-auto rounded-xl border border-line-strong bg-surface p-1 shadow-xl shadow-black/40"
         >
           {error && <p className="px-2 py-1.5 font-mono text-xs break-words text-err">{error}</p>}

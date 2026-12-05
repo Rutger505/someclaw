@@ -497,7 +497,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                   <button
                     type="button"
                     onClick={stop}
-                    title={conv?.outbox ? "Stop (Esc): the messages after this turn go back into the composer" : "Stop (Esc)"}
+                    title={conv?.outbox ? "Stop (Alt+S): the messages after this turn go back into the composer" : "Stop (Alt+S)"}
                     className="grid size-8 place-items-center rounded-full bg-elevated text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-err/15 hover:text-err hover:ring-err/40"
                   >
                     <Square size={12} fill="currentColor" />
@@ -882,7 +882,7 @@ function Waiting({ resume, usage, onCancel, onNow, onEdit }: { resume: Resume; u
         )}
         <button
           onClick={onCancel}
-          title={queued.length ? "Cancel: queued messages go back into the composer" : "Cancel auto-resume (Esc)"}
+          title={queued.length ? "Cancel: queued messages go back into the composer" : "Cancel auto-resume (Alt+S)"}
           className="-mr-1 grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg"
         >
           <X size={14} />
@@ -906,7 +906,7 @@ function ScheduleMenu({ resets, usageError, onPick, onClose }: { resets: Usage["
     };
   }, []);
   return (
-    <div ref={box} data-popover-open className="absolute right-0 bottom-10 z-20 flex w-72 flex-col gap-0.5 rounded-xl border border-line-strong bg-surface p-1.5 shadow-xl shadow-black/40">
+    <div ref={box} className="absolute right-0 bottom-10 z-20 flex w-72 flex-col gap-0.5 rounded-xl border border-line-strong bg-surface p-1.5 shadow-xl shadow-black/40">
       <p className="px-2 pt-1 pb-1.5 text-xs text-faint">Send at the next reset</p>
       {resets.map((w) => (
         <button

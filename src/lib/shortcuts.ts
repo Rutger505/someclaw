@@ -11,6 +11,7 @@ export type Action =
   | "archive"
   | "rename"
   | "abort"
+  | "close"
   | "sidebar"
   | "focus"
   | "search"
@@ -33,7 +34,9 @@ export const KEYMAP: Binding[] = [
   { action: "prev", keys: "Ctrl+↑", label: "Previous conversation", match: (e) => ctrl(e) && !e.shiftKey && e.key === "ArrowUp" },
   { action: "archive", keys: "Ctrl+Shift+E", label: "Archive / unarchive conversation", match: (e) => ctrl(e) && e.shiftKey && e.code === "KeyE" },
   { action: "rename", keys: "F2", label: "Rename conversation", match: (e) => bare(e) && e.key === "F2" },
-  { action: "abort", keys: "Esc", label: "Stop the running turn", match: (e) => bare(e) && e.key === "Escape" },
+  // Not Esc: too easy to hit by accident. Alt+S is Firefox's History menu accesskey; the handler always consumes it.
+  { action: "abort", keys: "Alt+S", label: "Stop the running turn", match: (e) => alt(e) && e.code === "KeyS" },
+  { action: "close", keys: "Esc", label: "Close shortcuts overlay", match: (e) => bare(e) && e.key === "Escape" },
   { action: "sidebar", keys: "Ctrl+B", label: "Toggle sidebar", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyB" },
   { action: "focus", keys: "Ctrl+L", label: "Focus message input", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyL" },
   { action: "search", keys: "Ctrl+K", label: "Search conversations (titles + messages)", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyK" },
@@ -59,8 +62,6 @@ export function useShortcuts(handler: (action: Action, e: KeyboardEvent) => bool
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing) return;
       const action = matchAction(e);
-      // An open popover (model picker) closes on Esc itself; Esc then must not stop the turn.
-      if (action === "abort" && document.querySelector("[data-popover-open]")) return;
       if (!action || ref.current(action, e) === false) return;
       e.preventDefault();
       e.stopPropagation();

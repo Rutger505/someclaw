@@ -64,7 +64,7 @@ No shell at hand: "Ask rocky to approve this browser" shows a 6-digit request co
 
 ## Shortcuts
 
-Ctrl+1-9 open conversation 1-9 (sidebar order: newest created first, stable), Ctrl+O new, Ctrl+↑/↓ previous/next, Ctrl+Shift+E archive, F2 rename, Esc stop, Ctrl+B sidebar, Ctrl+L focus input, Ctrl+/ help. In the input: Enter send (steers while rocky works), Ctrl+Enter after the running turn. The sidebar shows each number before the title. Browser tabs keep Ctrl+1-9: use an app window (Chromium `--app`, Omarchy web app).
+Ctrl+1-9 open conversation 1-9 (sidebar order: newest created first, stable), Ctrl+O new, Ctrl+↑/↓ previous/next, Ctrl+Shift+E archive, F2 rename, Alt+S stop (Esc no longer stops), Ctrl+B sidebar, Ctrl+L focus input, Ctrl+/ help. In the input: Enter send (steers while rocky works), Ctrl+Enter after the running turn. The sidebar shows each number before the title. Browser tabs keep Ctrl+1-9: use an app window (Chromium `--app`, Omarchy web app).
 
 ## Not done
 
