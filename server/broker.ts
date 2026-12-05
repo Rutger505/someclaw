@@ -12,7 +12,7 @@ import { keepSubagentEvent } from "../shared/subagent";
 import { doneUsage, errorText, grownIdle, rateLimited } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
 import { channelCommand } from "../shared/commands";
-import { keptChannels, OPEN_REFUSALS, reconnectDelay, refusalText, SEND_REFUSALS } from "../shared/channel";
+import { applySteer, carriedSteers, inRecentHistory, keptChannels, missingAfterReplay, OPEN_REFUSALS, reconnectDelay, refusalText, SEND_REFUSALS, shown } from "../shared/channel";
 import {
   RESUME_TEXT,
   parseCron,
@@ -71,7 +71,8 @@ type Conv = {
   resumePending?: boolean;
   /** Resume attempt followed and where its frames start in turn/tools: a reattach to the same attempt drops what's after. */
   resumeMark?: { attempt: number; turn: number; tools: number };
-  /** Steers sent this turn, and how many ZeroClaw answered with `steer_queued` (the last ones: shared/resume.ts). */
+  /** Steers sent this turn, and how many ZeroClaw answered with `steer_queued` (the last ones: shared/resume.ts).
+   * Gateway sessions only: channel steers are keyed by message_id in `turn` (channelSteer). */
   steers: string[];
   queuedCount: number;
   /** Steers ZeroClaw runs as the next turns, in order: followed after this turn instead of going idle. */
@@ -103,6 +104,9 @@ type Conv = {
   reattached?: boolean;
   /** done with no_reply (precheck): no reply in the history to wait for. */
   noReply?: boolean;
+  /** Steer events put back after the channel replay unless it has them: cut by its truncation, or carried (queued
+   * as the next turn) from the previous turn. */
+  restore?: GatewayEvent[];
 };
 
 
@@ -529,6 +533,9 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   // Queued steers run without this socket when it only followed the turn (or is gone).
   const follower = !!c.attached || !c.up;
   c.queuedNext.push(...queuedSteers(c.steers, c.queuedCount));
+  // channel: steers ZeroClaw runs as the next channel turn stay shown until it starts (no queuedNext: the socket follows it)
+  let carry = c.channel ? carriedSteers(c.turn) : [];
+  c.restore = [];
   c.steers = [];
   c.queuedCount = 0;
   c.recovering = c.resumePending = false;
@@ -581,9 +588,18 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   c.error = error;
   c.turn = [];
   save();
+  // failed turn: its error stays shown, the queued turn shows once it starts
+  if (failed) carry = [];
+  else if (h) carry = carry.filter((e) => !inRecentHistory(h, String(e.content ?? "")));
   // right away: a message sent now must not start a turn of its own while ZeroClaw runs the queued one
-  const queued = c.queuedNext.length > 0;
-  if (queued) startQueued(c, follower);
+  const queued = c.queuedNext.length > 0 || carry.length > 0;
+  if (c.queuedNext.length) startQueued(c, follower);
+  else if (carry.length) {
+    console.log(`broker: ${c.id}: ${carry.length} steer(s) queued as the next channel turn, waiting for it`);
+    begin(c, null);
+    c.turn.push(...carry);
+    armStartCheck(c);
+  }
   // channel socket: the next turn's frames that came while this one finished
   if (c.channel && c.early.length) for (const m of c.early.splice(0)) onChannelEvent(c, m);
   await refresh();
@@ -614,6 +630,7 @@ function begin(c: Conv, text: string | null, extra: { next_turn?: true } = {}) {
   c.attachTries = 0;
   c.steers = [];
   c.queuedCount = 0;
+  c.restore = [];
   c.resumeMark = c.expectUntil = undefined;
   if (text !== null) {
     const time = new Date(c.startedAt).toISOString();
@@ -754,11 +771,25 @@ function onChannelEvent(c: Conv, m: GatewayEvent) {
   if (m.type === "channel_turn") {
     c.origin = m.origin === "web" ? "web" : "channel";
     console.log(`broker: ${c.id}: following channel turn ${m.turn_id} (origin ${c.origin}, attempt ${m.attempt ?? 0})`);
-  } else {
+  } else if (m.type === "steer" || m.type === "steer_queued") channelSteer(c, m);
+  else {
     if (m.type === "done" && m.no_reply) c.noReply = true;
     onFrame(c, m.type === "channel_notice" ? { type: "notice", message: String(m.content ?? ""), channel: true } : m);
   }
   if (c.replay && c.status === "running" && !c.finishing && --c.replay === 0) channelReplayed(c);
+}
+
+/** steer / steer_queued of the followed channel turn (zeroclaw-patches 0018): shown as a user event, once per
+ * message_id (a web one may be shown at `accepted` already). Queued: ZeroClaw runs it as the next channel turn, which
+ * this socket follows anyway: nothing started here (no queuedNext). */
+function channelSteer(c: Conv, m: GatewayEvent) {
+  const id = String(m.message_id ?? "");
+  if (!id) return console.warn(`broker: ${c.id}: channel ${m.type} without message_id, dropped`);
+  const what = `${m.type === "steer_queued" ? "queued steer" : "steer"} ${id} (${m.origin ?? "?"})`;
+  const { event, changed } = applySteer(c.turn, m, new Date().toISOString());
+  if (event) record(c, event);
+  if (changed && !c.replay) void pushSnapshot(c.id).catch((e) => console.error(`broker: snapshot ${c.id}:`, msg(e)));
+  console.debug(`broker: ${c.id}: channel ${what} ${event ? "shown" : changed ? "updated" : "already shown"}${c.replay ? " (replay)" : ""}`);
 }
 
 function onChannelAttached(c: Conv, m: GatewayEvent) {
@@ -784,6 +815,8 @@ function onChannelAttached(c: Conv, m: GatewayEvent) {
     if (!mark || mark.attempt === attempt) {
       // same run again (socket reopened, or our attach): its replay has every step since the mark
       if (mark) {
+        // steers cut here come back in the replay (0018); older gateways don't replay ours: put back after it
+        c.restore = [...(c.restore ?? []), ...c.turn.slice(mark.turn).filter((e) => e.type === "user" && e.message_id)];
         c.turn.length = mark.turn;
         c.tools.length = mark.tools;
       }
@@ -799,8 +832,10 @@ function onChannelAttached(c: Conv, m: GatewayEvent) {
     }
   } else {
     if (c.status !== "running") begin(c, null); // WhatsApp turn (or ours, its `accepted` still to come)
-    // the turn's prompt is in the history now: the pending copy goes, the snapshot after the replay shows it
-    c.turn = c.turn.filter((e) => !(e.type === "user" && e.pending_start));
+    // the turn's prompt is in the history now: the pending copy goes, the snapshot after the replay shows it. Carried
+    // (queued) steers: back after the replay, unless it or the history has them (one of them is this turn's prompt).
+    c.restore = [...(c.restore ?? []), ...c.turn.filter((e) => e.type === "user" && e.carried)];
+    c.turn = c.turn.filter((e) => !(e.type === "user" && (e.pending_start || e.carried)));
     c.channelTurn = id;
   }
   c.reattached = false;
@@ -813,8 +848,24 @@ function onChannelAttached(c: Conv, m: GatewayEvent) {
 }
 
 function channelReplayed(c: Conv) {
-  void pushSnapshot(c.id).catch((e) => console.error(`broker: snapshot ${c.id}:`, msg(e)));
+  const back = missingAfterReplay(c.turn, c.restore ?? []);
+  c.restore = [];
+  if (back.length) console.debug(`broker: ${c.id}: ${back.length} steer(s) not in the replay, put back`);
+  c.turn.push(...back);
+  void dropStarted(c)
+    .catch((e) => console.warn(`broker: ${c.id}: history for queued steers: ${msg(e)}`))
+    .then(() => pushSnapshot(c.id))
+    .catch((e) => console.error(`broker: snapshot ${c.id}:`, msg(e)));
   broadcastList();
+}
+
+/** Carried (queued) steers whose turn started: the history has them now. */
+async function dropStarted(c: Conv) {
+  if (!c.turn.some((e) => e.carried)) return;
+  const h = await history(c.id);
+  const before = c.turn.length;
+  c.turn = c.turn.filter((e) => !(e.carried && inRecentHistory(h, String(e.content ?? ""))));
+  if (c.turn.length < before) console.debug(`broker: ${c.id}: ${before - c.turn.length} queued steer(s) in the history now, dropped`);
 }
 
 /** Turn expected on the channel socket but no `attached` yet: `attach` asks (answers running or not). */
@@ -889,8 +940,10 @@ async function channelSend(c: Conv, text: string, fail: Fail): Promise<string | 
       begin(c, null);
       armStartCheck(c);
     }
-    record(c, { type: "user", content: text, steer: true, time: new Date().toISOString() });
-    c.steers.push(text);
+    // keyed by message_id: the turn's steer frame (zeroclaw-patches 0018) may have come first; older gateways send none
+    const id = String(m.message_id ?? "");
+    if (id && shown(c.turn, id)) console.debug(`broker: ${c.id}: steer ${id} (web) shown by its frame already`);
+    else record(c, { type: "user", content: text, steer: true, ...(id && { message_id: id }), origin: "web", time: new Date().toISOString() });
     broadcastList();
     return "steered into the running channel turn";
   }
