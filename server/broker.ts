@@ -11,6 +11,7 @@ import { issueSummary } from "../shared/todos";
 import { keepSubagentEvent } from "../shared/subagent";
 import { doneUsage, errorText, grownIdle, rateLimited } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
+import { channelCommand } from "../shared/commands";
 import { keptChannels, OPEN_REFUSALS, reconnectDelay, refusalText, SEND_REFUSALS } from "../shared/channel";
 import {
   RESUME_TEXT,
@@ -1407,6 +1408,11 @@ async function sendText(id: string, raw: string, fail: Fail): Promise<string | u
   const channel = channelOf(id);
   // Turn just ended (loading history): injecting now would land after `done`. Wait it out, then start a turn.
   for (let i = 0; c.finishing && i < 100; i++) await Bun.sleep(100);
+  // ZeroClaw handles these itself, no LLM call: never held by a rate limit (nor taken as an ask_user answer)
+  if (channel && channelCommand(channel, text)) {
+    console.log(`broker: ${id}: ${text.trim().split(/\s+/)[0]} is a ${channel} command, sent past the rate-limit queue`);
+    return channelSend(c, text, fail);
+  }
   if (c.status !== "running") {
     if (queueMessage(id, text)) {
       broadcastList();

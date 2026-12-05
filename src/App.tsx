@@ -193,6 +193,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
           onDraft={setDraftEmpty}
           onToggleSidebar={() => setSidebar((x) => !x)}
           onSent={() => !route && setRoute(openId)}
+          onNew={() => open(null)}
           // overlay sidebar (narrow screens) covers the composer the files went into
           onDropped={() => !wideQuery.matches && setSidebar(false)}
           issue={!route && issue ? { ref: issue, ...issueState } : null}
