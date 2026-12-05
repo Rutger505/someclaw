@@ -41,3 +41,56 @@ export function keptChannels(
   const open = channel.map((s) => s.session_id).filter((id) => viewed.has(id) && !recent.includes(id));
   return [...open, ...recent];
 }
+
+// ---------- steers (zeroclaw-patches 0018) ----------
+// A followed channel turn records `steer` (taken as steering) and `steer_queued` (runs as its own next turn) for every
+// message offered to it, WhatsApp (origin channel) or ours (origin web, message_id = the `accepted` id). Shown as user
+// events keyed by message_id: one per message, whichever of `accepted` / frame / replay comes first.
+
+type Ev = { type: string; [k: string]: unknown };
+
+const sameMessage = (id: string) => (e: Ev) => e.type === "user" && !!id && e.message_id === id;
+
+/** Applies a steer/steer_queued frame to the running turn's events. event: to record (append + emit); changed: an
+ * event in `turn` was edited/removed in place (needs a snapshot). A `carried` copy (queued in the previous turn) gives
+ * way to this turn's frame, at its spot. */
+export function applySteer(turn: Ev[], m: Ev, time: string): { event: Ev | null; changed: boolean } {
+  const id = String(m.message_id ?? "");
+  const queued = m.type === "steer_queued";
+  const event: Ev = {
+    type: "user",
+    content: String(m.content ?? ""),
+    steer: true,
+    ...(id && { message_id: id }),
+    origin: m.origin === "web" ? "web" : "channel",
+    time,
+    ...(queued && { next_turn: true }),
+  };
+  const i = turn.findIndex(sameMessage(id));
+  if (i < 0) return { event, changed: false };
+  const e = turn[i]!;
+  if (e.carried) {
+    turn.splice(i, 1);
+    return { event, changed: true };
+  }
+  if (!queued || e.next_turn) return { event: null, changed: false };
+  e.next_turn = true;
+  return { event: null, changed: true };
+}
+
+/** A user event for this message is shown already. */
+export const shown = (turn: Ev[], id: string) => turn.some(sameMessage(id));
+
+/** Steer events of the turn queued as the next turn: carried past its end until that turn starts (the history then
+ * has them). */
+export const carriedSteers = (turn: Ev[]): Ev[] =>
+  turn.filter((e) => e.type === "user" && e.next_turn && e.message_id).map((e) => ({ ...e, carried: true }));
+
+/** Content among the history's recent user messages (date prefix already stripped): a queued message's turn started. */
+export function inRecentHistory(history: { role: string; content: string }[], content: string, recent = 20): boolean {
+  return history.slice(-recent).some((m) => m.role === "user" && m.content.trim() === content.trim());
+}
+
+/** Restores events cut by a replay truncation that the replay didn't bring back (older gateway: web steers recorded at
+ * `accepted` only). */
+export const missingAfterReplay = (turn: Ev[], cut: Ev[]): Ev[] => cut.filter((e) => !shown(turn, String(e.message_id ?? "")));
