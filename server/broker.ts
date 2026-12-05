@@ -604,7 +604,7 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   if (c.channel && c.early.length) for (const m of c.early.splice(0)) onChannelEvent(c, m);
   await refresh();
   await pushSnapshot(c.id);
-  // Web chats: title from the user message even when the turn failed (rate limit, abort); channels only after a reply.
+  // Fallback (title on send failed): web chats from the user message even when the turn failed; channels only after a reply.
   if (h && (!failed || !channelOf(c.id))) autoTitle(c, h);
   if (queued) return;
   closeWhenIdle(c);
@@ -661,6 +661,8 @@ async function startTurn(c: Conv, text: string) {
   try {
     const up = await upstream(c);
     up.send(JSON.stringify({ type: "message", content: text }));
+    // Web chats: title from the user's message right away, not after the turn (autoTitle skips titled/named ones)
+    autoTitle(c, [{ role: "user", content: text, created_at: new Date().toISOString() }]);
   } catch (e) {
     record(c, { type: "error", message: msg(e) });
     finish(c, "error", msg(e));
