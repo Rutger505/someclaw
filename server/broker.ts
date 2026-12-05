@@ -779,7 +779,7 @@ function onChannelEvent(c: Conv, m: GatewayEvent) {
   if (c.replay && c.status === "running" && !c.finishing && --c.replay === 0) channelReplayed(c);
 }
 
-/** steer / steer_queued of the followed channel turn (zeroclaw-patches 0018): shown as a user event, once per
+/** steer / steer_queued of the followed channel turn (zeroclaw-patches 0019): shown as a user event, once per
  * message_id (a web one may be shown at `accepted` already). Queued: ZeroClaw runs it as the next channel turn, which
  * this socket follows anyway: nothing started here (no queuedNext). */
 function channelSteer(c: Conv, m: GatewayEvent) {
@@ -815,7 +815,7 @@ function onChannelAttached(c: Conv, m: GatewayEvent) {
     if (!mark || mark.attempt === attempt) {
       // same run again (socket reopened, or our attach): its replay has every step since the mark
       if (mark) {
-        // steers cut here come back in the replay (0018); older gateways don't replay ours: put back after it
+        // steers cut here come back in the replay (0019); older gateways don't replay ours: put back after it
         c.restore = [...(c.restore ?? []), ...c.turn.slice(mark.turn).filter((e) => e.type === "user" && e.message_id)];
         c.turn.length = mark.turn;
         c.tools.length = mark.tools;
@@ -940,7 +940,7 @@ async function channelSend(c: Conv, text: string, fail: Fail): Promise<string | 
       begin(c, null);
       armStartCheck(c);
     }
-    // keyed by message_id: the turn's steer frame (zeroclaw-patches 0018) may have come first; older gateways send none
+    // keyed by message_id: the turn's steer frame (zeroclaw-patches 0019) may have come first; older gateways send none
     const id = String(m.message_id ?? "");
     if (id && shown(c.turn, id)) console.debug(`broker: ${c.id}: steer ${id} (web) shown by its frame already`);
     else record(c, { type: "user", content: text, steer: true, ...(id && { message_id: id }), origin: "web", time: new Date().toISOString() });

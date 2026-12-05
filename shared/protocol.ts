@@ -6,7 +6,7 @@ import type { Attachment } from "./attachments";
 /** Raw gateway /ws/chat event (chunk, chunk_reset, message, done, aborted, tool_call, tool_result, error, session_start,
  * ask_user, ...), plus `user` for a message the broker sent (`steer`; `next_turn`: ZeroClaw runs it as its own turn),
  * `ask_user_answered` for an answer it passed on and `notice` for its own remarks (restarts, reattach). Channel turns:
- * `user` also for any message steered into them (gateway `steer`/`steer_queued` frames, zeroclaw-patches 0018), with
+ * `user` also for any message steered into them (gateway `steer`/`steer_queued` frames, zeroclaw-patches 0019), with
  * `message_id` (one event per message) and `origin` web|channel; `carried`: queued in the previous turn, shown until
  * its own turn starts. */
 export type GatewayEvent = { type: string; [k: string]: unknown };
