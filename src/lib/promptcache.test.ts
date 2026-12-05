@@ -1,0 +1,47 @@
+import { describe, expect, test } from "bun:test";
+import { cacheState, parseSent, ttlSecs } from "./promptcache";
+import type { Item } from "./items";
+
+describe("ttlSecs", () => {
+  test("parses config values", () => {
+    expect(ttlSecs("5m")).toBe(300);
+    expect(ttlSecs("1h")).toBe(3600);
+    expect(ttlSecs("90s")).toBe(90);
+  });
+  test("unset or junk is null", () => {
+    expect(ttlSecs("<unset>")).toBeNull();
+    expect(ttlSecs(null)).toBeNull();
+    expect(ttlSecs("1d")).toBeNull();
+  });
+});
+
+describe("cacheState", () => {
+  const sent = "2026-12-05T10:00:00.123456789Z";
+  const at = parseSent(sent);
+  test("expires one TTL after the last reply, tokens from its turn", () => {
+    const turn = { at: 1, provider: "anthropic.opus", model: "m", input: 900_000, last: 130_000 };
+    const older = { at: 0, provider: "p", model: "m", last: 1 };
+    const items: Item[] = [
+      { kind: "user", text: "hi", at: 0 },
+      { kind: "agent", text: "yo", at: 1, sent, turn },
+      { kind: "user", text: "next", at: 2 },
+    ];
+    expect(cacheState(items, [older, turn], 3600)).toEqual({ expires: at + 3_600_000, tokens: 130_000 });
+  });
+  test("reply without own turn info falls back to the latest turn with tokens", () => {
+    const items: Item[] = [{ kind: "agent", text: "from whatsapp", at: 5, sent }];
+    const turns = [
+      { at: 1, provider: "p", model: "m", last: 10 },
+      { at: 3, provider: "p", model: "m", last: 30 },
+      { at: 4, provider: "p", model: "m" },
+    ];
+    expect(cacheState(items, turns, 300)).toEqual({ expires: at + 300_000, tokens: 30 });
+  });
+  test("old turns without last: no token estimate", () => {
+    const items: Item[] = [{ kind: "agent", text: "x", at: 1, sent, turn: { at: 1, provider: "p", model: "m", input: 5 } }];
+    expect(cacheState(items, [], 300)).toEqual({ expires: at + 300_000 });
+  });
+  test("no reply yet: null", () => {
+    expect(cacheState([{ kind: "user", text: "hi", at: 0 }], [], 300)).toBeNull();
+  });
+});

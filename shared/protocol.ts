@@ -115,10 +115,11 @@ export type CronJob = { job: string; name: string | null };
 export type ToolLog = { at: number; events: GatewayEvent[] };
 
 /** Model that answered history[at], from the turn's done frame. provider: serving provider ref (e.g. anthropic.opus).
- * Tokens summed over the turn's model calls (input includes cached); ms: send to done. Absent in turns saved before. */
+ * Tokens summed over the turn's model calls (input includes cached); last: input tokens of its last model call (the prefix
+ * a next turn re-sends); ms: send to done. Absent in turns saved before. */
 /** One titler turn: when, the title it produced, its model + tokens (from the done frame). */
 export type TitleRun = Omit<TurnModel, "at"> & { at: string; name: string };
-export type TurnModel = { at: number; provider: string; model: string; input?: number; cached?: number; output?: number; ms?: number; subInput?: number; subOutput?: number };
+export type TurnModel = { at: number; provider: string; model: string; input?: number; cached?: number; last?: number; output?: number; ms?: number; subInput?: number; subOutput?: number };
 
 /** A configured provider profile (providers.models.<family>.<alias>). ref = "<family>.<alias>". */
 export type ModelOption = { ref: string; family: string; alias: string; model: string };
