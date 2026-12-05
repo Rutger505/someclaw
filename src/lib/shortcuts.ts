@@ -28,7 +28,7 @@ const bare = (e: Key) => !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
 export const KEYMAP: Binding[] = [
   { action: "open-n", keys: "Ctrl+1…9", label: "Open conversation 1-9", match: (e) => ctrl(e) && !e.shiftKey && /^Digit[1-9]$/.test(e.code) },
   // e.code, not e.key: Shift+1 is "!" on US, "1"/"&" elsewhere; the physical key is the same everywhere.
-  { action: "issue-n", keys: "Ctrl+Shift+1…9", label: "New conversation about sidebar issue 1-9", match: (e) => ctrl(e) && e.shiftKey && /^Digit[1-9]$/.test(e.code) },
+  { action: "issue-n", keys: "Ctrl+Shift+1…9", label: "New conversation about sidebar issue 1-9 (Ctrl+Shift+1 in an issue's conversation: show that issue)", match: (e) => ctrl(e) && e.shiftKey && /^Digit[1-9]$/.test(e.code) },
   { action: "new", keys: "Ctrl+O", label: "New conversation", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyO" },
   { action: "next", keys: "Ctrl+↓", label: "Next conversation", match: (e) => ctrl(e) && !e.shiftKey && e.key === "ArrowDown" },
   { action: "prev", keys: "Ctrl+↑", label: "Previous conversation", match: (e) => ctrl(e) && !e.shiftKey && e.key === "ArrowUp" },
@@ -36,7 +36,7 @@ export const KEYMAP: Binding[] = [
   { action: "rename", keys: "F2", label: "Rename conversation", match: (e) => bare(e) && e.key === "F2" },
   // Not Esc: too easy to hit by accident. Alt+S is Firefox's History menu accesskey; the handler always consumes it.
   { action: "abort", keys: "Alt+S", label: "Stop the running turn", match: (e) => alt(e) && e.code === "KeyS" },
-  { action: "close", keys: "Esc", label: "Close shortcuts overlay", match: (e) => bare(e) && e.key === "Escape" },
+  { action: "close", keys: "Esc", label: "Close shortcuts overlay / issue panel", match: (e) => bare(e) && e.key === "Escape" },
   { action: "sidebar", keys: "Ctrl+B", label: "Toggle sidebar", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyB" },
   { action: "focus", keys: "Ctrl+L", label: "Focus message input", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyL" },
   { action: "search", keys: "Ctrl+K", label: "Search conversations (titles + messages)", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyK" },

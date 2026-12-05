@@ -1,5 +1,6 @@
 // GitHub-like issue page (title, state, timeline of body + comments, labels/assignees column) for the new-conversation
-// slot and for a user message's issue chip. Body and comments render with the assistant's Markdown.
+// slot, a user message's issue chip and a conversation's issue panel (Ctrl+Shift+1). Body and comments render with the assistant's Markdown.
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { ChevronDown, ChevronRight, CircleCheck, CircleDot, ExternalLink, Loader, RotateCcw, X } from "lucide-react";
 import type { IssueDetail, IssueMark, IssueRef, TodoLabel } from "../../shared/todos";
 import { ago, when } from "../lib/time";
@@ -164,6 +165,41 @@ export function IssueDetails({ mark }: { mark: IssueMark }) {
   return (
     <div className="w-full rounded-2xl border border-line bg-surface/60 p-4">
       <IssueView issue={ref} state={state} fallback={mark.context} />
+    </div>
+  );
+}
+
+/**
+ * The issue a conversation was started from, over its messages (Ctrl+Shift+1 / header button). Opens at the bottom (the
+ * newest comments) and stays there while the fresh copy and markdown load, until scrolled up.
+ */
+export function IssuePanel({ issue, column }: { issue: IssueRef; column: string }) {
+  const state = useIssue(issue);
+  const box = useRef<HTMLDivElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  useLayoutEffect(() => {
+    if (box.current) box.current.scrollTop = box.current.scrollHeight;
+  }, []);
+  useEffect(() => {
+    const el = box.current;
+    if (!el || !body.current) return;
+    const follow = new ResizeObserver(() => stick.current && (el.scrollTop = el.scrollHeight));
+    follow.observe(body.current);
+    return () => follow.disconnect();
+  }, []);
+  return (
+    <div
+      ref={box}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+      }}
+      className="absolute inset-0 z-10 overflow-y-auto bg-base"
+    >
+      <div ref={body} className={`${column} py-8`}>
+        <IssueView issue={issue} state={state} />
+      </div>
     </div>
   );
 }

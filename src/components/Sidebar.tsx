@@ -1,11 +1,11 @@
-import { Archive, ArchiveRestore, CalendarClock, ChevronRight, ListOrdered, CircleAlert, Clock, ExternalLink, Keyboard, Loader, MessageCircle, Plus, RefreshCw, Search as SearchIcon, X } from "lucide-react";
+import { Archive, ArchiveRestore, CalendarClock, ChevronRight, ListOrdered, CircleAlert, CircleCheck, Clock, ExternalLink, Keyboard, Loader, MessageCircle, Plus, RefreshCw, Search as SearchIcon, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useReducer, useRef, useState } from "react";
 import type { Conversation, SearchHit, Usage } from "../../shared/protocol";
 import type { IssueRef } from "../../shared/todos";
 import { DASHBOARD_URL } from "../App";
 import type { Link, Search } from "../lib/broker";
 import { HttpError } from "../lib/gateway";
-import { groups, needsAttention } from "../lib/groups";
+import { groups, needsAttention, type IssueRepo } from "../lib/groups";
 import { ago, until, when } from "../lib/time";
 import type { useTodos } from "../lib/todos";
 
@@ -103,7 +103,11 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
   const focusSearch = () => (searchOpen ? (box.current?.focus(), box.current?.select()) : setSearchOpen(true));
   const closeSearch = () => (query(""), setSearchOpen(false));
   useImperativeHandle(ref, () => ({ search: focusSearch }));
-  const { active, surfaced, archived } = groups(list);
+  const { active, issues, surfaced, archived, numbered } = groups(list, todos.todos);
+  const num = (c: Conversation) => {
+    const i = numbered.indexOf(c);
+    return i < 0 ? null : i + 1;
+  };
   const query = (v: string) => (setQ(v), onSearch(v));
   const searching = q.trim().length > 0;
   const matches = useMemo(() => (searching ? searchList(list ?? [], q, found) : []), [list, q, found, searching]);
@@ -186,10 +190,11 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
         ) : (
         <>
         <div className="flex flex-col gap-0.5">
-          {active.map((c, i) => (
-            <Row key={c.id} c={c} n={i < 9 ? i + 1 : null} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />
+          {active.map((c) => (
+            <Row key={c.id} c={c} n={num(c)} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />
           ))}
         </div>
+        <Issues todos={todos} issues={issues} open={issueOpen} onIssue={onIssue} thread={(c) => <Row key={c.id} c={c} n={num(c)} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />} />
         {surfaced.length > 0 && (
           <div className="mt-4 flex flex-col gap-0.5">
             {surfaced.map((c) => (
@@ -216,7 +221,6 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
             )}
           </>
         )}
-        <Issues todos={todos} open={issueOpen} onIssue={onIssue} />
         </>
         )}
       </div>
@@ -346,9 +350,11 @@ function UsagePanel({ usage }: { usage: Usage }) {
   );
 }
 
-/** Open GitHub issues per repo, one line each; position 1-9 across the section = Ctrl+Shift+1-9. */
-function Issues({ todos: { todos, stale, loading, error, refresh }, open, onIssue }: { todos: ReturnType<typeof useTodos>; open: IssueRef | null; onIssue: (ref: IssueRef) => void }) {
-  let n = 0;
+/**
+ * Open GitHub issues per repo, one line each (position 1-9 across the section = Ctrl+Shift+1-9), the conversations started
+ * from an issue indented below it. Issues no longer in the open list stay while they have conversations.
+ */
+function Issues({ todos: { todos, stale, loading, error, refresh }, issues, open, onIssue, thread }: { todos: ReturnType<typeof useTodos>; issues: IssueRepo[]; open: IssueRef | null; onIssue: (ref: IssueRef) => void; thread: (c: Conversation) => React.ReactNode }) {
   return (
     <section className="mt-4">
       <div className="mb-1 flex items-center gap-1 px-2.5 text-xs font-medium text-muted">
@@ -372,27 +378,29 @@ function Issues({ todos: { todos, stale, loading, error, refresh }, open, onIssu
       {!todos && loading && <p className="px-2.5 text-xs text-faint">Loading…</p>}
       {todos && todos.repos.length === 0 && <p className="px-2.5 text-xs text-faint">No open issues.</p>}
       {todos?.truncated && <p className="px-2.5 text-[11px] text-warn">First {todos.total} only: gh search limit</p>}
-      {todos?.repos.map((r) => (
+      {issues.map((r) => (
         <div key={r.repo} className="mb-1">
           <p className="truncate px-2.5 pt-1 text-[11px] text-faint" title={r.repo}>{r.repo.split("/")[1]}</p>
-          {r.issues.map((i) => {
-            const k = ++n <= 9 ? n : null;
-            const ref = { repo: r.repo, number: i.number, title: i.title, url: i.url };
-            const isOpen = open?.repo === r.repo && open.number === i.number;
+          {r.issues.map(({ ref, todo, k, threads }) => {
+            const isOpen = open?.repo === ref.repo && open.number === ref.number;
+            const labels = todo?.labels.length ? `\n${todo.labels.map((l) => l.name).join(", ")}` : "";
             return (
-              <a
-                key={i.number}
-                href={i.url}
-                onClick={inApp(() => onIssue(ref))}
-                title={`${r.repo}#${i.number}: ${i.title}${i.labels.length ? `\n${i.labels.map((l) => l.name).join(", ")}` : ""}\nclick: new conversation about it${k ? ` (Ctrl+Shift+${k})` : ""} · Ctrl+click: GitHub`}
-                className={`relative flex h-7 items-center gap-2 rounded-md px-2.5 text-[13px] transition-colors ${
-                  isOpen ? "bg-elevated text-fg" : "text-fg-2 hover:bg-elevated/60 hover:text-fg"
-                }`}
-              >
-                {isOpen && <span className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-accent" />}
-                <span className="w-4 shrink-0 font-mono text-[10px] text-faint">{k && `#${k}`}</span>
-                <span className="min-w-0 flex-1 truncate">{i.title}</span>
-              </a>
+              <div key={ref.number}>
+                <a
+                  href={ref.url}
+                  onClick={inApp(() => onIssue(ref))}
+                  title={`${ref.repo}#${ref.number}: ${ref.title}${labels}${todo ? "" : "\nnot in the open issues list (closed, or the list isn't loaded)"}\nclick: new conversation about it${k ? ` (Ctrl+Shift+${k})` : ""} · Ctrl+click: GitHub`}
+                  className={`relative flex h-7 items-center gap-2 rounded-md px-2.5 text-[13px] transition-colors ${
+                    isOpen ? "bg-elevated text-fg" : `${todo ? "text-fg-2" : "text-muted"} hover:bg-elevated/60 hover:text-fg`
+                  }`}
+                >
+                  {isOpen && <span className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-accent" />}
+                  <span className="w-4 shrink-0 font-mono text-[10px] text-faint">{k && `#${k}`}</span>
+                  <span className="min-w-0 flex-1 truncate">{todo?.title ?? ref.title}</span>
+                  {!todo && <CircleCheck size={12} className="shrink-0 text-faint" />}
+                </a>
+                {threads.length > 0 && <div className="mb-1 ml-4 flex flex-col gap-0.5 border-l border-line pl-1">{threads.map(thread)}</div>}
+              </div>
             );
           })}
         </div>
