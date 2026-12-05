@@ -1,6 +1,7 @@
 import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, CircleHelp, Clock, Copy, ListOrdered, Pencil, Send, Upload, CornerDownRight, GitBranch, ImagePlus, Info, ListPlus, MessageCircle, PanelLeft, Paperclip, Pin, RotateCcw, Square, Terminal, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { previewText, splitAttachments, withAttachments, type Attachment } from "../../shared/attachments";
+import { channelCommand, webCommand } from "../../shared/commands";
 import type { ClientMsg, Conversation, Outbox, Resume, Scheduled, TitleRun, TurnModel, Usage } from "../../shared/protocol";
 import { stamp, until, when } from "../lib/time";
 import type { Snapshot } from "../lib/broker";
@@ -31,6 +32,8 @@ type Props = {
   onToggleSidebar: () => void;
   /** A message went out (the new-conversation slot moves to its own #id). */
   onSent: () => void;
+  /** `/new` or `/clear` in a gateway conversation: open a new one. */
+  onNew: () => void;
   usage: Usage | null;
   /** Search hit: scroll to history[at] once loaded. */
   jump: { at: number; n: number } | null;
@@ -50,7 +53,7 @@ type Pending = { key: string; name: string; image: boolean; local?: File; file?:
 const synced = (file: Attachment): Pending => ({ key: file.path, name: file.name, image: file.image, file });
 const uploaded = (fs: Pending[]) => fs.flatMap((f) => (f.file ? [f.file] : []));
 
-export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, send, deliver, onDraft: onDraftEmpty, onToggleSidebar, onSent, usage, jump, onDropped, issue, onIssueRemove }, ref) {
+export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, send, deliver, onDraft: onDraftEmpty, onToggleSidebar, onSent, onNew, usage, jump, onDropped, issue, onIssueRemove }, ref) {
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<Pending[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -196,7 +199,10 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   let full: { label: string; at: string } | null = null;
   for (const w of usage?.windows ?? [])
     if (w.percent >= 100 && w.resets_at && Date.parse(w.resets_at) > Date.now() && (!full || w.resets_at > full.at)) full = { label: w.label, at: w.resets_at };
-  const queues = !running && !!full;
+  // slash commands: ZeroClaw (channel threads) or someclaw (gateway ones) handles them, no LLM call, never queued
+  const plain = !files.length && !issue;
+  const command = plain && (channel ? channelCommand(channel, draft) : !!webCommand(draft));
+  const queues = !running && !!full && !command;
   /** Puts held-back text back in the composer (cancel / edit), before what's typed there. */
   const restore = (texts: string[]) => setDraft((d) => [...texts, d].filter((x) => x.trim()).join("\n\n"));
   function stop() {
@@ -211,6 +217,12 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
    * goes out after this turn as its own turn. window: at that usage window's next reset. */
   const submit = (opt: { window?: string; after?: boolean } = {}) => {
     if (!canSend) return;
+    if (plain && !channel && webCommand(draft)) {
+      console.info(`someclaw: ${draft.trim()}: opening a new conversation`);
+      setDraft("");
+      editDraft(id, "", []);
+      return onNew();
+    }
     // Issue context goes in as text; a failed send gives it back into the draft, so nothing is lost.
     const kept = { id, draft: issue?.detail ? withIssue(issue.detail, draft) : draft.trim(), files };
     const text = withAttachments(kept.draft, files.map((f) => f.file!));
