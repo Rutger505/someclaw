@@ -604,7 +604,8 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   if (c.channel && c.early.length) for (const m of c.early.splice(0)) onChannelEvent(c, m);
   await refresh();
   await pushSnapshot(c.id);
-  if (h && !failed) autoTitle(c, h);
+  // Web chats: title from the user message even when the turn failed (rate limit, abort); channels only after a reply.
+  if (h && (!failed || !channelOf(c.id))) autoTitle(c, h);
   if (queued) return;
   closeWhenIdle(c);
   // Next held-back message. Failed: the outbox waits for the user (a rate limit moves it into the wait instead).
@@ -1331,7 +1332,7 @@ function backfillTitles() {
   if (titling.size || !state.token) return;
   const next = sessions.find(
     (s) =>
-      s.message_count >= 2 &&
+      s.message_count >= (s.channel_id ? 2 : 1) &&
       !state.titled[s.session_id] &&
       (s.channel_id ? channelNeedsTitle(s) : !s.name) &&
       convs.get(s.session_id)?.status !== "running" &&
@@ -1340,7 +1341,8 @@ function backfillTitles() {
   );
   if (!next) return;
   history(next.session_id)
-    .then((h) => (h.some((m) => m.role === "assistant") ? autoTitle(conv(next.session_id), h) : undefined))
+    // web chats need only the user message (first turn may have failed); channels wait for a reply
+    .then((h) => (h.some((m) => m.role === (next.channel_id ? "assistant" : "user")) ? autoTitle(conv(next.session_id), h) : undefined))
     .catch((e) => {
       titleFailedAt.set(next.session_id, Date.now());
       console.error(`broker: title backfill ${next.session_id}:`, msg(e));
