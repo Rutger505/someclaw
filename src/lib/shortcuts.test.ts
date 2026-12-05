@@ -29,3 +29,12 @@ test("existing bindings unchanged", () => {
   expect(matchAction(key("KeyK", { ctrl: true }, "k"))).toBe("search");
   expect(matchAction(key("KeyE", { ctrl: true, shift: true }, "E"))).toBe("archive");
 });
+
+test("Alt+R refreshes issues; reload keys stay with the browser", () => {
+  expect(matchAction(key("KeyR", { alt: true }, "r"))).toBe("refresh-issues");
+  expect(matchAction(key("KeyR", { alt: true }, "®"))).toBe("refresh-issues");
+  expect(matchAction(key("KeyR", { ctrl: true }, "r"))).toBeNull();
+  expect(matchAction(key("KeyR", { ctrl: true, shift: true }, "R"))).toBeNull();
+  expect(matchAction(key("KeyR", { alt: true, shift: true }, "R"))).toBeNull();
+  expect(matchAction(key("F5", {}, "F5"))).toBeNull();
+});

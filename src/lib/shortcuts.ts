@@ -14,12 +14,14 @@ export type Action =
   | "sidebar"
   | "focus"
   | "search"
+  | "refresh-issues"
   | "help";
 
 type Key = Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "key" | "code">;
 type Binding = { action: Action; keys: string; label: string; match: (e: Key) => boolean };
 
 const ctrl = (e: Key) => (e.ctrlKey || e.metaKey) && !e.altKey;
+const alt = (e: Key) => e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
 const bare = (e: Key) => !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
 
 export const KEYMAP: Binding[] = [
@@ -35,6 +37,8 @@ export const KEYMAP: Binding[] = [
   { action: "sidebar", keys: "Ctrl+B", label: "Toggle sidebar", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyB" },
   { action: "focus", keys: "Ctrl+L", label: "Focus message input", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyL" },
   { action: "search", keys: "Ctrl+K", label: "Search conversations (titles + messages)", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyK" },
+  // Not Ctrl+R/Ctrl+Shift+R/F5: those reload the page. Alt+R is free in Chromium + Firefox (no menu accesskey R).
+  { action: "refresh-issues", keys: "Alt+R", label: "Refresh sidebar issues", match: (e) => alt(e) && e.code === "KeyR" },
   { action: "help", keys: "Ctrl+/", label: "Shortcuts", match: (e) => ctrl(e) && e.key === "/" },
 ];
 

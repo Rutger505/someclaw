@@ -70,7 +70,17 @@ export function useTodos() {
     };
   }, [load]);
 
-  return { todos, stale, loading, error, refresh: () => load(true) };
+  // No-op while a load runs (button is disabled then; the shortcut must not abort it and start over).
+  const refresh = useCallback(() => {
+    if (ctrl.current) {
+      console.debug("todos: refresh skipped, load already running");
+      return;
+    }
+    console.info("todos: refresh (skipping server cache)");
+    void load(true);
+  }, [load]);
+
+  return { todos, stale, loading, error, refresh };
 }
 
 /** Issues in sidebar order (repos newest activity first, then their issues): position i is Ctrl+Shift+(i+1). */

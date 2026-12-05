@@ -350,7 +350,7 @@ function Issues({ todos: { todos, stale, loading, error, refresh }, open, onIssu
         <button
           onClick={refresh}
           disabled={loading}
-          title={`Refresh (skips the server's 1 min cache)${todos ? `\ngh search ran ${when(todos.at)} (${ago(todos.at)})${stale ? ", cached copy" : ""}` : ""}`}
+          title={`Refresh (Alt+R, skips the server's 1 min cache)${todos ? `\ngh search ran ${when(todos.at)} (${ago(todos.at)})${stale ? ", cached copy" : ""}` : ""}`}
           className="ml-auto grid size-6 place-items-center rounded text-faint transition-colors hover:bg-elevated hover:text-fg disabled:opacity-60"
         >
           <RefreshCw size={12} className={loading ? "animate-spin" : ""} />

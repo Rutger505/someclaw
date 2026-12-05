@@ -143,6 +143,8 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
         if (side.current) return side.current.search();
         setSidebar(true);
         return void requestAnimationFrame(() => side.current?.search());
+      case "refresh-issues":
+        return todos.refresh();
       case "help":
         return setHelp((x) => !x);
     }
