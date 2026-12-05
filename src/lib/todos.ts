@@ -76,20 +76,41 @@ export function useTodos() {
 /** Issues in sidebar order (repos newest activity first, then their issues): position i is Ctrl+Shift+(i+1). */
 export const flatIssues = (t: Todos | null): (Todo & { repo: string })[] => t?.repos.flatMap((r) => r.issues.map((i) => ({ ...i, repo: r.repo }))) ?? [];
 
-export type IssueState = { detail: IssueDetail | null; error: Error | null; loading: boolean; retry: () => void };
+/** `stale`: detail is the IndexedDB copy, the server's hasn't arrived (yet, or the fetch failed: see error). */
+export type IssueState = { detail: IssueDetail | null; stale: boolean; error: Error | null; loading: boolean; retry: () => void };
 
-/** The full issue (body + comments) for `ref`, fetched as soon as it's picked so sending is instant. */
+/**
+ * The full issue (body + comments) for `ref`, fetched as soon as it's picked so sending is instant. Shows the cached copy
+ * (`issue:<repo>#<n>`) right away, swaps in the server's when it arrives and writes that back.
+ */
 export function useIssue(ref: IssueRef | null): IssueState {
   const [detail, setDetail] = useState<IssueDetail | null>(null);
+  const [stale, setStale] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [loading, setLoading] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const key = ref ? `${ref.repo}#${ref.number}` : "";
+  // Detail survives a retry (attempt): only a different issue clears it.
+  const shown = useRef("");
 
   useEffect(() => {
-    setDetail(null);
     setError(null);
+    const changed = shown.current !== key;
+    if (changed) {
+      shown.current = key;
+      setDetail(null);
+      setStale(false);
+    }
     if (!ref) return void setLoading(false);
+    let live = true;
+    let fresh = false;
+    if (changed)
+      void cacheGet<IssueDetail>(`issue:${key}`).then((d) => {
+        if (!live || fresh || !d) return;
+        console.debug(`todos: issue ${key} from cache`);
+        setDetail(d);
+        setStale(true);
+      });
     let ctrl: AbortController | null = null;
     let interrupted = false;
     const load = async () => {
@@ -99,8 +120,12 @@ export function useIssue(ref: IssueRef | null): IssueState {
         const path = `/someclaw/todos/issue?repo=${encodeURIComponent(ref.repo)}&number=${ref.number}`;
         const res = await fetch(path, { headers: { authorization: `Bearer ${getToken()}` }, signal: c.signal });
         if (!res.ok) throw new HttpError(res.status, `GET ${path}: ${res.status} ${await res.text()}`);
-        setDetail(await res.json());
+        const d: IssueDetail = await res.json();
+        fresh = true;
+        setDetail(d);
+        setStale(false);
         setError(null);
+        void cachePut(`issue:${key}`, d);
       } catch (e) {
         if (c.signal.aborted) return;
         console.warn(`todos: issue ${key} load failed:`, e);
@@ -125,10 +150,12 @@ export function useIssue(ref: IssueRef | null): IssueState {
       },
     });
     return () => {
+      live = false;
       off();
       ctrl?.abort();
     };
   }, [key, attempt]);
 
-  return { detail: detail && `${detail.repo}#${detail.number}` === key ? detail : null, error, loading, retry: () => setAttempt((n) => n + 1) };
+  const mine = detail && `${detail.repo}#${detail.number}` === key ? detail : null;
+  return { detail: mine, stale: !!mine && stale, error, loading, retry: () => setAttempt((n) => n + 1) };
 }

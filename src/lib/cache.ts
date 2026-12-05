@@ -1,8 +1,11 @@
 // Stale-while-revalidate for a page load (back from a link, reload): the last conversation list + snapshots, shown
-// until the broker's fresh ones arrive. IndexedDB, not localStorage: one snapshot with its tool logs can be MBs.
+// until the broker's fresh ones arrive; also opened GitHub issues. IndexedDB, not localStorage: one snapshot with its
+// tool logs can be MBs.
 const DB = "someclaw";
 const STORE = "cache";
-const KEEP = 30; // snapshots kept, least recently written dropped
+/** Pruned key prefixes: entries kept per prefix, least recently written dropped. Other keys are single entries. */
+const KEEP: Record<string, number> = { "snap:": 30, "issue:": 50 };
+const prefixOf = (key: string) => Object.keys(KEEP).find((p) => key.startsWith(p));
 
 let db: Promise<IDBDatabase> | null = null;
 const open = () =>
@@ -34,22 +37,28 @@ export const cacheGet = <T>(key: string): Promise<T | undefined> =>
 
 export const cachePut = (key: string, value: unknown) =>
   run("readwrite", (s) => void s.put({ at: Date.now(), value } satisfies Entry<unknown>, key))
-    .then(() => (key.startsWith("snap:") ? prune(key) : undefined))
+    .then(() => prune(key))
     .catch(warn(`put ${key}`));
 
 export const cacheClear = () => {
-  localStorage.removeItem(INDEX);
+  for (const p of Object.keys(KEEP)) localStorage.removeItem(indexKey(p));
   return run("readwrite", (s) => void s.clear()).catch(warn("clear"));
 };
 
-/** Write times of the cached snapshots, so pruning doesn't read MBs of them back. */
-const INDEX = "cache.snaps";
+/** Write times of a prefix's entries, so pruning doesn't read MBs of them back. "snap:" keeps its original name. */
+const indexKey = (prefix: string) => (prefix === "snap:" ? "cache.snaps" : `cache.${prefix.slice(0, -1)}s`);
 
 async function prune(key: string) {
-  const index: Record<string, number> = JSON.parse(localStorage.getItem(INDEX) ?? "{}");
+  const prefix = prefixOf(key);
+  if (!prefix) return;
+  const name = indexKey(prefix);
+  const index: Record<string, number> = JSON.parse(localStorage.getItem(name) ?? "{}");
   index[key] = Date.now();
-  const drop = Object.keys(index).sort((a, b) => index[a]! - index[b]!).slice(0, Math.max(0, Object.keys(index).length - KEEP));
+  const drop = Object.keys(index).sort((a, b) => index[a]! - index[b]!).slice(0, Math.max(0, Object.keys(index).length - KEEP[prefix]!));
   for (const k of drop) delete index[k];
-  localStorage.setItem(INDEX, JSON.stringify(index));
-  if (drop.length) await run("readwrite", (s) => drop.forEach((k) => s.delete(k)));
+  localStorage.setItem(name, JSON.stringify(index));
+  if (drop.length) {
+    console.debug(`cache: pruned ${drop.length} ${prefix} entries`);
+    await run("readwrite", (s) => drop.forEach((k) => s.delete(k)));
+  }
 }
