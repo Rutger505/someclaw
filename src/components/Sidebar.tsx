@@ -5,6 +5,7 @@ import type { IssueRef } from "../../shared/todos";
 import { DASHBOARD_URL } from "../App";
 import type { Link, Search } from "../lib/broker";
 import { HttpError } from "../lib/gateway";
+import { groups, needsAttention } from "../lib/groups";
 import { ago, until, when } from "../lib/time";
 import type { useTodos } from "../lib/todos";
 
@@ -102,8 +103,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
   const focusSearch = () => (searchOpen ? (box.current?.focus(), box.current?.select()) : setSearchOpen(true));
   const closeSearch = () => (query(""), setSearchOpen(false));
   useImperativeHandle(ref, () => ({ search: focusSearch }));
-  const active = list?.filter((c) => !c.archived) ?? [];
-  const archived = list?.filter((c) => c.archived) ?? [];
+  const { active, surfaced, archived } = groups(list);
   const query = (v: string) => (setQ(v), onSearch(v));
   const searching = q.trim().length > 0;
   const matches = useMemo(() => (searching ? searchList(list ?? [], q, found) : []), [list, q, found, searching]);
@@ -190,6 +190,13 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
             <Row key={c.id} c={c} n={i < 9 ? i + 1 : null} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />
           ))}
         </div>
+        {surfaced.length > 0 && (
+          <div className="mt-4 flex flex-col gap-0.5">
+            {surfaced.map((c) => (
+              <Row key={c.id} c={c} n={null} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />
+            ))}
+          </div>
+        )}
         {archived.length > 0 && (
           <>
             <button
@@ -409,7 +416,7 @@ function Row({ c, n, open, onOpen, onArchive }: { c: Conversation; n: number | n
         {n}
       </span>
       <span className={`flex-1 truncate ${c.unread ? "font-medium text-fg" : ""}`}>{convTitle(c)}</span>
-      {(c.channel || c.status !== "idle" || c.unread || c.outbox || c.scheduled.length > 0) && (
+      {(c.channel || needsAttention(c)) && (
         <span className="flex shrink-0 items-center gap-1.5 group-hover:hidden">
           {c.channel && <MessageCircle size={14} className="text-muted" />}
           <StatusIcon c={c} />
