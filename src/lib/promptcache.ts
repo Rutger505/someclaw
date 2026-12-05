@@ -26,8 +26,15 @@ export type CacheState = {
  * Last model call ≈ the last reply's stored time (it ends the turn); tokens from that reply's turn, else the latest turn with them.
  */
 export function cacheState(items: Item[], turns: TurnModel[], ttl: number): CacheState | null {
+  // a turn is running: its model calls keep the cache warm
+  if (items.some((it) => (it.kind === "agent" || it.kind === "tools") && it.live)) return null;
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i]!;
+    // sent after the last reply and picked up: its turn's first model call refreshed the cache
+    if (it.kind === "user" && it.sent && !it.unprocessed && !it.steer) {
+      const at = parseSent(it.sent);
+      if (!isNaN(at) && at + ttl * 1000 > Date.now()) return null;
+    }
     if (it.kind !== "agent" || !it.sent) continue;
     const at = parseSent(it.sent);
     if (isNaN(at)) return null;

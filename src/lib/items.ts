@@ -50,8 +50,13 @@ function addEvent(items: Item[], e: GatewayEvent, live: boolean) {
     case "done": {
       const full = String(e.full_response ?? e.content ?? "").trim();
       // Streamed chunks already show it; only fill in when nothing streamed.
-      if (full && !items.some((x) => x.kind === "agent")) items.push({ kind: "agent", text: full });
-      for (const x of items) if (x.kind === "agent" || x.kind === "tools" || x.kind === "plan") x.live = false;
+      const sent = typeof e.time === "string" ? e.time : undefined;
+      if (full && !items.some((x) => x.kind === "agent")) items.push({ kind: "agent", text: full, sent });
+      for (const x of items) {
+        if (x.kind === "agent" || x.kind === "tools" || x.kind === "plan") x.live = false;
+        // streamed replies have no stored time until history reloads: the turn's end stands in
+        if (x.kind === "agent" && !x.sent && sent) x.sent = sent;
+      }
       break;
     }
     case "tool_call": {
