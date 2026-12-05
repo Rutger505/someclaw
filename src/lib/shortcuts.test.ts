@@ -38,3 +38,9 @@ test("Alt+R refreshes issues; reload keys stay with the browser", () => {
   expect(matchAction(key("KeyR", { alt: true, shift: true }, "R"))).toBeNull();
   expect(matchAction(key("F5", {}, "F5"))).toBeNull();
 });
+
+test("Alt+S stops the turn by physical key, Esc only closes", () => {
+  expect(matchAction(key("KeyS", { alt: true }, "ß"))).toBe("abort");
+  expect(matchAction(key("KeyS", { alt: true, shift: true }, "S"))).toBeNull();
+  expect(matchAction(key("Escape", {}, "Escape"))).toBe("close");
+});
