@@ -55,10 +55,6 @@ type Conv = {
   /** When the running turn started and its done frame arrived: the turn's duration. */
   startedAt?: number;
   doneAt?: number;
-  /** Last gateway frame of the running turn (or its start): the silence watchdog's clock. */
-  lastFrameAt?: number;
-  /** tool_call/approval_request frames still waiting for their result: silence is expected then. */
-  pending?: number;
   /** Bumped per turn: a recover() loop of an earlier turn stops. */
   gen?: number;
   /** Gateway socket lost mid-turn: polling the gateway to see whether the turn survived (recover()). */
@@ -71,7 +67,7 @@ type Conv = {
   attached?: boolean;
   /** Attach attempts this turn; gateway without attach (< 0.8.7-p5) or repeated failures: poll instead. */
   attachTries?: number;
-  /** Killed turn waiting for ZeroClaw to resume it (`attached` with `pending`): silence is expected. */
+  /** Killed turn waiting for ZeroClaw to resume it (`attached` with `pending`). */
   resumePending?: boolean;
   /** Resume attempt followed and where its frames start in turn/tools: a reattach to the same attempt drops what's after. */
   resumeMark?: { attempt: number; turn: number; tools: number };
@@ -399,7 +395,6 @@ function upstream(c: Conv): Promise<WebSocket> {
   up.onmessage = (e) => {
     try {
       const m = JSON.parse(String(e.data)) as GatewayEvent;
-      if (c.up === up && !QUIET_FRAMES.has(String(m.type))) c.lastFrameAt = Date.now();
       if (c.up !== up) return; // replaced socket: its late frames would be followed twice
       if (c.channel) onChannelEvent(c, m);
       else onEvent(c, m);
@@ -467,8 +462,6 @@ function onFrame(c: Conv, m: GatewayEvent) {
   if (STEP_TYPES.has(m.type)) {
     c.tools.push(m);
   }
-  if (m.type === "tool_call" || m.type === "approval_request") c.pending = (c.pending ?? 0) + 1;
-  if (m.type === "tool_result" || m.type === "sop_approval_result") c.pending = Math.max(0, (c.pending ?? 0) - 1);
   if (m.type === "done") {
     c.done = m;
     c.doneAt = Date.now();
@@ -615,9 +608,8 @@ function begin(c: Conv, text: string | null, extra: { next_turn?: true } = {}) {
   c.error = null;
   c.turn = [];
   c.tools = [];
-  c.lastFrameAt = c.startedAt = Date.now();
+  c.startedAt = Date.now();
   c.done = c.doneAt = undefined;
-  c.pending = 0;
   c.attached = c.recovering = c.resumePending = false;
   c.attachTries = 0;
   c.steers = [];
@@ -813,8 +805,6 @@ function onChannelAttached(c: Conv, m: GatewayEvent) {
   }
   c.reattached = false;
   c.startChecks = 0;
-  c.pending = 0;
-  c.lastFrameAt = Date.now();
   c.resumeMark = { attempt, turn: c.turn.length, tools: c.tools.length };
   c.replay = Number(m.replayed) || 0;
   console.log(`broker: ${c.id}: attached to channel turn ${id}${attempt ? ` (attempt ${attempt})` : ""}, ${c.replay} frames replayed`);
@@ -1021,8 +1011,6 @@ function onAttached(c: Conv, m: GatewayEvent) {
   }
   c.recovering = false;
   c.attached = true;
-  c.pending = 0;
-  c.lastFrameAt = Date.now();
   const attempt = Number(m.attempt) || 0;
   if (kind === "fresh") {
     // the replay has every step
@@ -1066,41 +1054,11 @@ function recoverInflight() {
     c.gen = 1;
     c.status = "running";
     c.startedAt = r.startedAt;
-    c.lastFrameAt = Date.now();
     c.turn = [{ type: "user", content: r.text, time: r.time, ...(r.fork && { fork: r.fork }) }, { type: "notice", message: "someclaw restarted mid-turn: reattaching" }];
     c.recovering = true;
     console.log(`broker: ${id}: was running when someclaw stopped, reattaching`);
     void recover(c);
   }
-}
-
-// ---------- silence watchdog ----------
-// A turn whose gateway goes quiet (no text, no tool call, no thinking) for SILENCE_MS is stuck: seen as conversations
-// that looked busy forever. Aborted and marked failed. Not while a tool runs or waits for approval (tools have their
-// own timeouts). Generous: one long reply (e.g. writing a big file) streams nothing until its tool call arrives.
-
-const SILENCE_MS = Number(process.env.SOMECLAW_SILENCE_MS) || 10 * 60_000;
-// Socket/handshake frames: not a sign the turn is alive.
-const QUIET_FRAMES = new Set(["session_start", "connected", "connect", "accepted", "info"]);
-
-setInterval(() => {
-  const now = Date.now();
-  for (const c of convs.values())
-    if (c.status === "running" && !c.finishing && !c.recovering && !c.resumePending && !c.pending && !(c.channel && !c.up) && now - (c.lastFrameAt ?? now) > SILENCE_MS) stalled(c);
-}, Math.min(15_000, SILENCE_MS / 2));
-
-async function stalled(c: Conv) {
-  const after = SILENCE_MS >= 120_000 ? `${Math.round(SILENCE_MS / 60_000)} min` : `${Math.round(SILENCE_MS / 1000)} s`;
-  const error = `no response from the gateway for ${after} (no text, no tool calls): turn aborted by someclaw`;
-  console.error(`broker: ${c.id}: ${error}`);
-  record(c, { type: "error", message: error });
-  // Fresh socket for the next turn; the closed one's onclose ignores it (c.up already replaced).
-  dropUpstream(c, "stalled");
-  finish(c, "error", error);
-  if (state.token)
-    await api(state.token, `/api/sessions/${encodeURIComponent(c.id)}/abort`, { method: "POST" }).catch((e) =>
-      console.error(`broker: abort stalled ${c.id}:`, msg(e)),
-    );
 }
 
 // ---------- auto-resume after rate limits ----------
