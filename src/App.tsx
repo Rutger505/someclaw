@@ -8,6 +8,7 @@ import { COMPOSER_KEYS, KEYMAP, useShortcuts } from "./lib/shortcuts";
 import { Chat, type ChatHandle } from "./components/Chat";
 import { Kbd, Sidebar, type SidebarHandle } from "./components/Sidebar";
 import { ReloadBanner } from "./components/ReloadBanner";
+import { groups } from "./lib/groups";
 import { flatIssues, useIssue, useTodos } from "./lib/todos";
 import type { IssueRef } from "../shared/todos";
 
@@ -57,7 +58,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [draftEmpty, setDraftEmpty] = useState(true);
   const chat = useRef<ChatHandle>(null);
   const conv = list?.find((c) => c.id === openId);
-  const active = list?.filter((c) => !c.archived) ?? [];
+  const { active, surfaced } = groups(list);
 
   useVersionReload(draftEmpty);
 
@@ -99,8 +100,9 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
   }, [conv?.name]);
 
   useShortcuts((action, e) => {
-    // The list the user sees: archived ones only when open.
-    const order = conv?.archived ? [...active, conv] : active;
+    // The list the user sees, in sidebar order: active, archived ones with activity, other archived ones only when open.
+    const shown = [...active, ...surfaced];
+    const order = conv && !shown.includes(conv) ? [...shown, conv] : shown;
     const at = order.findIndex((c) => c.id === openId);
     switch (action) {
       case "open-n": {
