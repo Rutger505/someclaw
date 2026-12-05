@@ -2,7 +2,7 @@
 // can take a while (gh, up to 20 s on a refresh), so it registers with away.ts: aborted on leave, retried on back.
 // Same for the issue picked as a new conversation's context (GET /someclaw/todos/issue, prefetched on pick).
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { IssueDetail, IssueRef, Todo, Todos } from "../../shared/todos";
+import type { IssueDetail, IssueRef, Todos } from "../../shared/todos";
 import { onAway } from "./away";
 import { cacheGet, cachePut } from "./cache";
 import { getToken, HttpError } from "./gateway";
@@ -82,9 +82,6 @@ export function useTodos() {
 
   return { todos, stale, loading, error, refresh };
 }
-
-/** Issues in sidebar order (repos newest activity first, then their issues): position i is Ctrl+Shift+(i+1). */
-export const flatIssues = (t: Todos | null): (Todo & { repo: string })[] => t?.repos.flatMap((r) => r.issues.map((i) => ({ ...i, repo: r.repo }))) ?? [];
 
 /** `stale`: detail is the IndexedDB copy, the server's hasn't arrived (yet, or the fetch failed: see error). */
 export type IssueState = { detail: IssueDetail | null; stale: boolean; error: Error | null; loading: boolean; retry: () => void };

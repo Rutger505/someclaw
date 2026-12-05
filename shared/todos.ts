@@ -100,6 +100,12 @@ export function parseIssueMessage(content: string): { text: string; issue?: Issu
   return issue ? { text: withAttachments(rest, files), issue } : { text: content };
 }
 
+/** The issue a conversation was started from: the <issue> block of its first user message. */
+export function messageIssue(content: string): IssueRef | null {
+  const { issue } = parseIssueMessage(content);
+  return issue ? { repo: issue.repo, number: issue.number, title: issue.title, url: issue.url } : null;
+}
+
 /** User message for previews, titles and search: the block becomes one "repo#n title" line. */
 export function issueSummary(content: string): string {
   const { files, text } = splitAttachments(content);

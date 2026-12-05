@@ -9,7 +9,7 @@ import { Chat, type ChatHandle } from "./components/Chat";
 import { Kbd, Sidebar, type SidebarHandle } from "./components/Sidebar";
 import { ReloadBanner } from "./components/ReloadBanner";
 import { groups } from "./lib/groups";
-import { flatIssues, useIssue, useTodos } from "./lib/todos";
+import { useIssue, useTodos } from "./lib/todos";
 import type { IssueRef } from "../shared/todos";
 
 export const DASHBOARD_URL = "https://zeroclaw.homelab.rutgerpronk.com";
@@ -58,13 +58,14 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [draftEmpty, setDraftEmpty] = useState(true);
   const chat = useRef<ChatHandle>(null);
   const conv = list?.find((c) => c.id === openId);
-  const { active, surfaced } = groups(list);
 
   useVersionReload(draftEmpty);
 
   // Open GitHub issues, always in the sidebar (also loaded while it's closed: Ctrl+Shift+1-9 works then too).
   const todos = useTodos();
-  const issues = flatIssues(todos.todos);
+  const { active, issues, threads, surfaced, numbered } = groups(list, todos.todos);
+  /** Conversation whose issue panel is open (Ctrl+Shift+1 in a conversation started from an issue). */
+  const [issueView, setIssueView] = useState<string | null>(null);
   /** Issue picked as the new conversation's context; fetched in full right away, dropped once in a conversation. */
   const [issue, setIssue] = useState<IssueRef | null>(null);
   const issueState = useIssue(issue);
@@ -100,19 +101,26 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
   }, [conv?.name]);
 
   useShortcuts((action, e) => {
-    // The list the user sees, in sidebar order: active, archived ones with activity, other archived ones only when open.
-    const shown = [...active, ...surfaced];
+    // The list the user sees, in sidebar order: active, issue conversations, archived ones with activity, other archived
+    // ones only when open.
+    const shown = [...active, ...threads, ...surfaced];
     const order = conv && !shown.includes(conv) ? [...shown, conv] : shown;
     const at = order.findIndex((c) => c.id === openId);
     switch (action) {
       case "open-n": {
-        const c = active[Number(e.code.slice(-1)) - 1];
+        const c = numbered[Number(e.code.slice(-1)) - 1];
         if (c) open(c.id);
         return;
       }
       case "issue-n": {
-        const i = issues[Number(e.code.slice(-1)) - 1];
-        if (i) openIssue({ repo: i.repo, number: i.number, title: i.title, url: i.url });
+        const n = Number(e.code.slice(-1));
+        // In a conversation started from an issue, Ctrl+Shift+1 is that issue (the sidebar's #1 is a click away).
+        if (n === 1 && conv?.issue) {
+          console.debug(`issue panel ${issueView === openId ? "closed" : "opened"} for ${openId}`);
+          return setIssueView((v) => (v === openId ? null : openId));
+        }
+        const i = issues.flatMap((r) => r.issues).find((x) => x.k === n);
+        if (i) openIssue(i.ref);
         return;
       }
       case "new":
@@ -129,8 +137,9 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
       case "rename":
         return chat.current?.rename();
       case "close":
-        if (!help) return false; // popovers, rename field, search handle their own Esc
-        return setHelp(false);
+        if (help) return setHelp(false);
+        if (issueView === openId) return setIssueView(null);
+        return false; // popovers, rename field, search handle their own Esc
       case "abort":
         // always consumed (Firefox would open its History menu), also when there's nothing to stop
         if (conv?.status !== "running" && conv?.status !== "waiting") return;
@@ -204,6 +213,8 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
           onDropped={() => !wideQuery.matches && setSidebar(false)}
           issue={!route && issue ? { ref: issue, ...issueState } : null}
           onIssueRemove={() => setIssue(null)}
+          issueView={issueView === openId && !!conv?.issue}
+          onIssueView={(on) => setIssueView(on ? openId : null)}
         />
       </div>
 
@@ -245,7 +256,7 @@ function Help({ onClose }: { onClose: () => void }) {
             </div>
           ))}
         </div>
-        <p className="mt-4 text-xs leading-relaxed text-muted">Numbers in the sidebar are the Ctrl+1-9 (conversations) and Ctrl+Shift+1-9 (issues) targets. Those only reach the page in an app window (Chromium --app / Omarchy web app); browser tabs keep them.</p>
+        <p className="mt-4 text-xs leading-relaxed text-muted">Numbers in the sidebar are the Ctrl+1-9 (conversations, then those under an issue) and Ctrl+Shift+1-9 (issues) targets. In a conversation started from an issue, Ctrl+Shift+1 shows that issue. Those only reach the page in an app window (Chromium --app / Omarchy web app); browser tabs keep them.</p>
       </div>
     </div>
   );

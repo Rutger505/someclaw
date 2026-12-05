@@ -1,4 +1,5 @@
 import type { Attachment } from "./attachments";
+import type { IssueRef } from "./todos";
 
 // Browser <-> someclaw server protocol over /someclaw/ws. The server (broker) owns the gateway sockets, so turns
 // and status survive tab switches, reloads and closed browsers.
@@ -74,6 +75,8 @@ export type Conversation = {
   error: string | null;
   /** First user message, shown until the auto-title lands. */
   preview: string | null;
+  /** Started from a GitHub issue (first message's <issue> block): listed under that issue in the sidebar. */
+  issue: IssueRef | null;
   archived: boolean;
   unread: boolean;
   /** Last auto-title failure (e.g. no titler agent); retried after the next turn. */

@@ -1,5 +1,6 @@
 // someclaw's own state (the gateway has no archive/tool history). JSON files in SOMECLAW_STATE_DIR, written atomically.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import type { IssueRef } from "../shared/todos";
 import type { Draft, ForkRef, Outbox, Resume, Scheduled, TitleRun, ToolLog, TurnModel } from "../shared/protocol";
 
 const DIR = process.env.SOMECLAW_STATE_DIR ?? `${process.env.HOME}/.local/state/someclaw`;
@@ -33,6 +34,8 @@ export type State = {
   /** Titler runs per conversation, last TITLE_RUNS_KEPT. */
   titleRuns: Record<string, TitleRun[]>;
   previews: Record<string, string>; // first message of conversations started here
+  /** Issue a conversation was started from (its first message's <issue> block); null: checked, none. */
+  issues: Record<string, IssueRef | null>;
   resume: Record<string, Resume>; // rate-limited conversations the broker resumes itself
   outbox: Record<string, Outbox>; // messages sent one turn each after the running one
   scheduled: Record<string, Scheduled[]>; // messages sent at a usage window's reset, oldest first
@@ -53,7 +56,7 @@ export type State = {
 };
 
 const FILE = `${DIR}/state.json`;
-export const state: State = { archived: {}, seen: {}, titled: {}, channelTitles: {}, titleRuns: {}, previews: {}, created: {}, resume: {}, outbox: {}, scheduled: {}, models: {}, inflight: {}, drafts: {}, fresh: crypto.randomUUID(), token: null, ...read(FILE, {}) };
+export const state: State = { archived: {}, seen: {}, titled: {}, channelTitles: {}, titleRuns: {}, previews: {}, issues: {}, created: {}, resume: {}, outbox: {}, scheduled: {}, models: {}, inflight: {}, drafts: {}, fresh: crypto.randomUUID(), token: null, ...read(FILE, {}) };
 // Dropped features' keys in old state files.
 for (const k of ["queues", "paused", "unpinned", "unprocessed", "cron"]) delete (state as Record<string, unknown>)[k];
 

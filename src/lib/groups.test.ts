@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import type { Conversation } from "../../shared/protocol";
+import type { Todos } from "../../shared/todos";
 import { groups } from "./groups";
 
 const conv = (id: string, over: Partial<Conversation> = {}): Conversation => ({
-  id, name: id, channel: null, created_at: "", last_activity: "", message_count: 1, status: "idle", error: null, preview: null,
+  id, name: id, channel: null, created_at: "", last_activity: "", message_count: 1, status: "idle", error: null, preview: null, issue: null,
   archived: true, unread: false, titleError: null, titleRuns: [], resume: null, outbox: null, scheduled: [], ...over,
 });
 
@@ -22,5 +23,32 @@ test("groups: archived with activity surface above Archived, idle + read stay in
   expect(g.active.map((c) => c.id)).toEqual(["a"]);
   expect(g.surfaced.map((c) => c.id)).toEqual(["busy", "err", "wait", "queued", "sched", "unread"]);
   expect(g.archived.map((c) => c.id)).toEqual(["quiet"]);
-  expect(groups(null)).toEqual({ active: [], surfaced: [], archived: [] });
+  expect(groups(null)).toEqual({ active: [], issues: [], threads: [], surfaced: [], archived: [], numbered: [] });
+});
+
+const ref = (repo: string, number: number) => ({ repo, number, title: `${repo} ${number}`, url: `https://github.com/${repo}/issues/${number}` });
+const todo = (number: number) => ({ number, title: `t${number}`, url: "", updatedAt: "", labels: [], assignees: [] });
+
+test("groups: issue conversations live under their issue, numbered after the active ones", () => {
+  const todos: Todos = { at: "", total: 3, truncated: false, repos: [{ repo: "o/a", updatedAt: "", issues: [todo(1), todo(2)] }, { repo: "o/b", updatedAt: "", issues: [todo(7)] }] };
+  const list = [
+    conv("plain", { archived: false }),
+    conv("b7", { archived: false, issue: ref("o/b", 7) }),
+    conv("a2", { archived: false, issue: ref("o/a", 2) }),
+    conv("a2-old", { archived: false, issue: ref("o/a", 2) }),
+    conv("closed", { archived: false, issue: ref("o/a", 9) }),
+    conv("gone", { archived: false, issue: ref("o/c", 4) }),
+    conv("a1-archived", { issue: ref("o/a", 1) }),
+  ];
+  const g = groups(list, todos);
+  expect(g.active.map((c) => c.id)).toEqual(["plain"]);
+  expect(g.archived.map((c) => c.id)).toEqual(["a1-archived"]);
+  expect(g.issues.map((r) => [r.repo, r.issues.map((i) => [i.ref.number, i.k, !!i.todo, i.threads.map((c) => c.id)])])).toEqual([
+    ["o/a", [[1, 1, true, []], [2, 2, true, ["a2", "a2-old"]], [9, null, false, ["closed"]]]],
+    ["o/b", [[7, 3, true, ["b7"]]]],
+    ["o/c", [[4, null, false, ["gone"]]]],
+  ]);
+  expect(g.numbered.map((c) => c.id)).toEqual(["plain", "a2", "a2-old", "closed", "b7", "gone"]);
+  // no todos (yet): every issue conversation still sits under its issue
+  expect(groups(list, null).active.map((c) => c.id)).toEqual(["plain"]);
 });

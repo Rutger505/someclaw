@@ -1,4 +1,4 @@
-import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, CircleHelp, Clock, Copy, ListOrdered, Pencil, Send, Upload, CornerDownRight, GitBranch, ImagePlus, Info, ListPlus, MessageCircle, PanelLeft, Paperclip, Pin, RotateCcw, Square, Terminal, X } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, CircleDot, CircleHelp, Clock, Copy, ListOrdered, Pencil, Send, Upload, CornerDownRight, GitBranch, ImagePlus, Info, ListPlus, MessageCircle, PanelLeft, Paperclip, Pin, RotateCcw, Square, Terminal, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { previewText, splitAttachments, withAttachments, type Attachment } from "../../shared/attachments";
 import { channelCommand, webCommand } from "../../shared/commands";
@@ -17,7 +17,7 @@ import { AttachmentChip } from "./Attachments";
 import { editDraft, editDraftElsewhere, getDraft, onDraft } from "../lib/drafts";
 import type { IssueState } from "../lib/todos";
 import { issueSummary, withIssue, type IssueRef } from "../../shared/todos";
-import { IssueChip, IssueDetails, IssueView } from "./Issue";
+import { IssueChip, IssueDetails, IssuePanel, IssueView } from "./Issue";
 
 /** stop: stops the running turn; its outbox (messages after it) goes back into the composer. */
 export type ChatHandle = { focus: () => void; rename: () => void; stop: () => void };
@@ -43,6 +43,9 @@ type Props = {
   /** New conversation from a sidebar issue: its full text goes before the first message. */
   issue: (IssueState & { ref: IssueRef }) | null;
   onIssueRemove: () => void;
+  /** Conversation started from an issue: that issue shown over the messages (Ctrl+Shift+1). */
+  issueView: boolean;
+  onIssueView: (open: boolean) => void;
 };
 
 /** One content width for messages and composer, so their edges line up. */
@@ -54,7 +57,7 @@ type Pending = { key: string; name: string; image: boolean; local?: File; file?:
 const synced = (file: Attachment): Pending => ({ key: file.path, name: file.name, image: file.image, file });
 const uploaded = (fs: Pending[]) => fs.flatMap((f) => (f.file ? [f.file] : []));
 
-export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, send, deliver, onDraft: onDraftEmpty, onToggleSidebar, onSent, onNew, usage, jump, onDropped, issue, onIssueRemove }, ref) {
+export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, send, deliver, onDraft: onDraftEmpty, onToggleSidebar, onSent, onNew, usage, jump, onDropped, issue, onIssueRemove, issueView, onIssueView }, ref) {
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<Pending[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -296,6 +299,16 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             )}
           </div>
         )}
+        {conv?.issue && (
+          <IconButton
+            onClick={() => onIssueView(!issueView)}
+            aria-pressed={issueView}
+            title={`${issueView ? "Back to the conversation" : `Show issue ${conv.issue.repo}#${conv.issue.number}`} (Ctrl+Shift+1)`}
+            className={issueView ? "bg-elevated text-ok" : ""}
+          >
+            <CircleDot size={17} />
+          </IconButton>
+        )}
         {!channel && <ModelSelector value={snap?.id === id ? snap.model : null} onChange={(ref) => send({ type: "model", id, ref })} />}
         {conv && (
           <IconButton onClick={() => send({ type: "archive", id, archived: !conv.archived })} title={conv.archived ? "Unarchive (Ctrl+Shift+E)" : "Archive (Ctrl+Shift+E)"}>
@@ -304,83 +317,87 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
         )}
       </header>
 
-      <div
-        ref={log}
-        className="flex-1 overflow-y-auto"
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-        }}
-      >
-        <div className={`${COLUMN} flex flex-col gap-5 py-8`}>
-          {conv?.titleError && <Banner label="Auto-title failed" text={conv.titleError} />}
-          {snap?.historyError && <Banner label="History failed to load" text={snap.historyError} />}
-          {!snap && <p className="text-sm text-muted">Loading…</p>}
-          {issue ? (
-            <IssueView issue={issue.ref} state={issue} onRemove={onIssueRemove} />
-          ) : (
-            snap && !items.length && !conv?.resume?.queued?.length && !conv?.outbox && !conv?.scheduled.length && <Empty />
-          )}
-          {items.map((item, i) => (
-            <Row
-              key={i}
-              item={item}
-              anchor={"at" in item ? item.at : undefined}
-              onAnswer={(request_id, answer) => send({ type: "answer", id, request_id, answer })}
-              // Reset to here: own conversations (not channel threads), between turns, only with something below to delete.
-              reset={
-                !channel && !running && "at" in item && item.at !== undefined && i < items.length - 1
-                  ? { below: historyLen - item.at - 1, run: () => send({ type: "reset", id, keep: item.at! + 1, seen: historyLen }) }
-                  : undefined
-              }
-            />
-          ))}
-          {conv?.error && !running && <Banner label="Turn failed" text={conv.error} />}
-          {conv?.outbox && (
-            <OutboxList
-              outbox={conv.outbox}
-              running={running}
-              onNow={() => send({ type: "flush", id })}
-              onCancel={() => {
-                restore(conv.outbox?.items ?? []);
-                conv.outbox?.items.forEach(() => send({ type: "unqueue", id, list: "outbox", index: 0 }));
-              }}
-              onEdit={(i) => {
-                restore([conv.outbox!.items[i]!]);
-                send({ type: "unqueue", id, list: "outbox", index: i });
-                input.current?.focus();
-              }}
-            />
-          )}
-          {!!conv?.scheduled.length && (
-            <ScheduledList
-              list={conv.scheduled}
-              onEdit={(i) => {
-                restore([conv.scheduled[i]!.text]);
-                send({ type: "unqueue", id, list: "scheduled", index: i });
-                input.current?.focus();
-              }}
-            />
-          )}
-          {conv?.resume && !running && (
-            <Waiting
-              resume={conv.resume}
-              usage={usage}
-              onCancel={() => {
-                restore(conv.resume?.queued ?? []);
-                send({ type: "abort", id });
-                // outbox items wait behind a resume only as resume.queued, so nothing else to restore
-              }}
-              onNow={() => send({ type: "flush", id })}
-              onEdit={(i) => {
-                restore([conv.resume!.queued![i]!]);
-                send({ type: "unqueue", id, list: "queued", index: i });
-                input.current?.focus();
-              }}
-            />
-          )}
-          {running && !asking && items.at(-1)?.kind !== "agent" && <Thinking />}
+      {/* isolate: the issue panel covers the messages, the composer's fade still lies over it */}
+      <div className="relative isolate flex min-h-0 flex-1 flex-col">
+        <div
+          ref={log}
+          className="flex-1 overflow-y-auto"
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+          }}
+        >
+          <div className={`${COLUMN} flex flex-col gap-5 py-8`}>
+            {conv?.titleError && <Banner label="Auto-title failed" text={conv.titleError} />}
+            {snap?.historyError && <Banner label="History failed to load" text={snap.historyError} />}
+            {!snap && <p className="text-sm text-muted">Loading…</p>}
+            {issue ? (
+              <IssueView issue={issue.ref} state={issue} onRemove={onIssueRemove} />
+            ) : (
+              snap && !items.length && !conv?.resume?.queued?.length && !conv?.outbox && !conv?.scheduled.length && <Empty />
+            )}
+            {items.map((item, i) => (
+              <Row
+                key={i}
+                item={item}
+                anchor={"at" in item ? item.at : undefined}
+                onAnswer={(request_id, answer) => send({ type: "answer", id, request_id, answer })}
+                // Reset to here: own conversations (not channel threads), between turns, only with something below to delete.
+                reset={
+                  !channel && !running && "at" in item && item.at !== undefined && i < items.length - 1
+                    ? { below: historyLen - item.at - 1, run: () => send({ type: "reset", id, keep: item.at! + 1, seen: historyLen }) }
+                    : undefined
+                }
+              />
+            ))}
+            {conv?.error && !running && <Banner label="Turn failed" text={conv.error} />}
+            {conv?.outbox && (
+              <OutboxList
+                outbox={conv.outbox}
+                running={running}
+                onNow={() => send({ type: "flush", id })}
+                onCancel={() => {
+                  restore(conv.outbox?.items ?? []);
+                  conv.outbox?.items.forEach(() => send({ type: "unqueue", id, list: "outbox", index: 0 }));
+                }}
+                onEdit={(i) => {
+                  restore([conv.outbox!.items[i]!]);
+                  send({ type: "unqueue", id, list: "outbox", index: i });
+                  input.current?.focus();
+                }}
+              />
+            )}
+            {!!conv?.scheduled.length && (
+              <ScheduledList
+                list={conv.scheduled}
+                onEdit={(i) => {
+                  restore([conv.scheduled[i]!.text]);
+                  send({ type: "unqueue", id, list: "scheduled", index: i });
+                  input.current?.focus();
+                }}
+              />
+            )}
+            {conv?.resume && !running && (
+              <Waiting
+                resume={conv.resume}
+                usage={usage}
+                onCancel={() => {
+                  restore(conv.resume?.queued ?? []);
+                  send({ type: "abort", id });
+                  // outbox items wait behind a resume only as resume.queued, so nothing else to restore
+                }}
+                onNow={() => send({ type: "flush", id })}
+                onEdit={(i) => {
+                  restore([conv.resume!.queued![i]!]);
+                  send({ type: "unqueue", id, list: "queued", index: i });
+                  input.current?.focus();
+                }}
+              />
+            )}
+            {running && !asking && items.at(-1)?.kind !== "agent" && <Thinking />}
+          </div>
         </div>
+        {issueView && conv?.issue && <IssuePanel issue={conv.issue} column={COLUMN} />}
       </div>
 
       <form

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { withAttachments } from "./attachments";
-import { issueContext, issueSummary, parseIssueBlock, parseIssueMessage, withIssue, type IssueDetail } from "./todos";
+import { issueContext, issueSummary, messageIssue, parseIssueBlock, parseIssueMessage, withIssue, type IssueDetail } from "./todos";
 
 const issue = (extra: Partial<IssueDetail> = {}): IssueDetail => ({
   repo: "Rutger505/someclaw",
@@ -75,4 +75,10 @@ test("issueSummary: block becomes one line before the typed text", () => {
   expect(issueSummary(withIssue(issue(), "fix this"))).toBe("Rutger505/someclaw#12 Sidebar issues\nfix this");
   expect(issueSummary(withIssue(issue(), ""))).toBe("Rutger505/someclaw#12 Sidebar issues");
   expect(issueSummary("plain")).toBe("plain");
+});
+
+test("messageIssue: the ref of a message's <issue> block (after attachment markers), null without one", () => {
+  const i = issue();
+  expect(messageIssue(withAttachments(withIssue(i, "go"), [{ name: "a.png", path: "/tmp/a.png", image: true }]))).toEqual({ repo: i.repo, number: i.number, title: i.title, url: `https://github.com/${i.repo}/issues/${i.number}` });
+  expect(messageIssue("just text")).toBeNull();
 });
