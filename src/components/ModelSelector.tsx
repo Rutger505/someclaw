@@ -5,22 +5,27 @@ import { api } from "../lib/gateway";
 
 type ConfigEntry = { path: string; value: unknown };
 
-/** Provider profiles (providers.models.<family>.<alias>) + rocky's default ref. Loaded once per page. */
-let optionsPromise: Promise<{ options: ModelOption[]; defaultRef: string | null }> | null = null;
-function loadOptions() {
+export type ModelConfig = { options: ModelOption[]; defaultRef: string | null; /** cache_ttl per provider ref, raw ("1h", "<unset>") */ ttls: Record<string, unknown> };
+
+/** Provider profiles (providers.models.<family>.<alias>) + rocky's default ref + cache TTLs. Loaded once per page. */
+let optionsPromise: Promise<ModelConfig> | null = null;
+export function loadOptions() {
   return (optionsPromise ??= Promise.all([
     api<{ entries: ConfigEntry[] }>("/api/config/list?prefix=providers.models"),
     api<{ value: unknown }>("/api/config/prop?path=agents.rocky.model_provider"),
   ])
-    .then(([config, current]) => ({
-      options: config.entries
-        .flatMap((e) => {
-          const m = /^providers\.models\.([^.]+)\.([^.]+)\.model$/.exec(e.path);
-          return m ? [{ ref: `${m[1]}.${m[2]}`, family: m[1]!, alias: m[2]!, model: typeof e.value === "string" ? e.value : "" }] : [];
-        })
-        .sort((a, b) => a.family.localeCompare(b.family) || a.model.localeCompare(b.model) || a.alias.localeCompare(b.alias)),
-      defaultRef: typeof current.value === "string" ? current.value : null,
-    }))
+    .then(([config, current]) => {
+      const options: ModelOption[] = [];
+      const ttls: Record<string, unknown> = {};
+      for (const e of config.entries) {
+        const m = /^providers\.models\.([^.]+)\.([^.]+)\.(model|cache_ttl)$/.exec(e.path);
+        if (!m) continue;
+        if (m[3] === "cache_ttl") ttls[`${m[1]}.${m[2]}`] = e.value;
+        else options.push({ ref: `${m[1]}.${m[2]}`, family: m[1]!, alias: m[2]!, model: typeof e.value === "string" ? e.value : "" });
+      }
+      options.sort((a, b) => a.family.localeCompare(b.family) || a.model.localeCompare(b.model) || a.alias.localeCompare(b.alias));
+      return { options, defaultRef: typeof current.value === "string" ? current.value : null, ttls };
+    })
     .catch((e) => {
       optionsPromise = null; // retry on next open
       throw e;
@@ -31,7 +36,7 @@ const label = (o: ModelOption) => o.model || o.alias;
 
 /** Per-conversation model picker: one dropdown, grouped by provider family. value null = rocky's default. */
 export function ModelSelector({ value, onChange }: { value: string | null; onChange: (ref: string | null) => void }) {
-  const [data, setData] = useState<{ options: ModelOption[]; defaultRef: string | null } | null>(null);
+  const [data, setData] = useState<ModelConfig | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);

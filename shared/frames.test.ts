@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { errorText, rateLimited } from "./frames";
+import { describe, expect, test } from "bun:test";
+import { doneUsage, errorText, rateLimited } from "./frames";
 
 test("turn_timeout: shown with its budget, never retried", () => {
   const m = { type: "error", code: "turn_timeout", budget_secs: 1800 };
@@ -24,4 +24,22 @@ test("error text: code + message, message only, raw frame", () => {
   expect(errorText({ type: "error", message: "boom" })).toBe("boom");
   expect(errorText({ type: "error", code: "X", message: "X: already prefixed" })).toBe("X: already prefixed");
   expect(errorText({ type: "error" })).toBe('{"type":"error"}');
+});
+
+describe("doneUsage", () => {
+  test("sums cached over providers, keeps the last call's input", () => {
+    const u = doneUsage({
+      type: "done",
+      provider_ref: "anthropic.opus",
+      model: "claude",
+      input_tokens: 300,
+      output_tokens: 20,
+      last_input_tokens: 120,
+      usage_by_provider: [{ cached_input_tokens: 100 }, { cached_input_tokens: 50 }],
+    });
+    expect(u).toMatchObject({ provider: "anthropic.opus", model: "claude", input: 300, cached: 150, last: 120, output: 20 });
+  });
+  test("missing usage stays undefined (old ZeroClaw / channel turns)", () => {
+    expect(doneUsage({ type: "done" })).toMatchObject({ input: undefined, cached: undefined, last: undefined });
+  });
 });

@@ -41,6 +41,7 @@ export function doneUsage(done: GatewayEvent): Omit<TurnModel, "at" | "ms"> {
     model: String(done.last_serving_model ?? done.model ?? ""),
     input: num(done.input_tokens),
     cached,
+    last: num(done.last_input_tokens),
     output: num(done.output_tokens),
     subInput: num(done.subagent_input_tokens),
     subOutput: num(done.subagent_output_tokens),

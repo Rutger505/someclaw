@@ -10,7 +10,8 @@ import { buildItems, type Item } from "../lib/items";
 import { Markdown } from "./Markdown";
 import { convTitle, IconButton, StatusIcon } from "./Sidebar";
 import { Plan, ToolGroup } from "./Tools";
-import { ModelSelector } from "./ModelSelector";
+import { loadOptions, ModelSelector } from "./ModelSelector";
+import { cacheState, DEFAULT_TTL_SECS, ttlSecs } from "../lib/promptcache";
 import { clipboardFiles, Editor, type EditorHandle } from "./Editor";
 import { AttachmentChip } from "./Attachments";
 import { editDraft, editDraftElsewhere, getDraft, onDraft } from "../lib/drafts";
@@ -204,6 +205,8 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const plain = !files.length && !issue;
   const command = plain && (channel ? channelCommand(channel, draft) : !!webCommand(draft));
   const queues = !running && !!full && !command;
+  const cache = useCacheWarning(items, snap?.id === id ? snap : null, channel);
+  const cold = !running && !queues && !command && cache;
   /** Puts held-back text back in the composer (cancel / edit), before what's typed there. */
   const restore = (texts: string[]) => setDraft((d) => [...texts, d].filter((x) => x.trim()).join("\n\n"));
   function stop() {
@@ -420,11 +423,13 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             />
             <div className="flex items-center gap-2 px-3 pb-2.5">
               {/* Phones: short status only; the keyboard hints squeezed into a narrow multi-line column next to the buttons. */}
-              <span className="min-w-0 truncate text-xs text-faint sm:hidden">
-                {running ? "rocky is working" : queues ? `${full!.label} limit full · queues until ${when(full!.at)}` : ""}
+              <span className={`min-w-0 truncate text-xs sm:hidden ${cold ? "text-warn" : "text-faint"}`} title={cold ? cold.title : undefined}>
+                {running ? "rocky is working" : queues ? `${full!.label} limit full · queues until ${when(full!.at)}` : cold ? cold.text : ""}
               </span>
-              <span className="hidden text-xs text-faint sm:inline">
-                {running
+              <span className={`hidden text-xs sm:inline ${cold ? "text-warn" : "text-faint"}`} title={cold ? cold.title : undefined}>
+                {cold
+                  ? cold.text
+                  : running
                   ? "rocky is working · Enter steers · Ctrl+Enter after this turn · Esc stops"
                   : queues
                     ? `${full!.label} limit full · Enter queues until ${when(full!.at)} (${until(full!.at)})`
@@ -533,6 +538,48 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
 type Reset = { below: number; run: () => void };
 
 type RowProps = { item: Item; reset?: Reset; onAnswer: (requestId: string, answer: string) => void };
+
+/**
+ * Composer hint once the provider's prompt cache for this conversation has likely expired (last reply + cache_ttl of the
+ * provider the next send uses): the next send re-sends the whole prefix uncached. Re-renders itself the moment it expires.
+ */
+function useCacheWarning(items: Item[], snap: Snapshot | null, channel: string | null): { text: string; title: string } | null {
+  const [ttl, setTtl] = useState<{ secs: number; note: string } | null>(null);
+  const [, tick] = useState(0);
+  // channel threads run on the channel's model; the per-conversation pick only applies to our own conversations
+  const picked = channel ? null : (snap?.model ?? null);
+  useEffect(() => {
+    let live = true;
+    loadOptions()
+      .then(({ defaultRef, ttls }) => {
+        const ref = picked ?? defaultRef;
+        const secs = ref ? ttlSecs(ttls[ref]) : null;
+        if (live) setTtl(secs !== null ? { secs, note: `cache_ttl of ${ref}` } : { secs: DEFAULT_TTL_SECS, note: `${ref ?? "default provider"} sets no cache_ttl: Anthropic default 5m` });
+      })
+      .catch((e) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.warn(`someclaw: cache_ttl unreadable, assuming 5m: ${msg}`);
+        if (live) setTtl({ secs: DEFAULT_TTL_SECS, note: `config unreadable (${msg}): Anthropic default 5m` });
+      });
+    return () => {
+      live = false;
+    };
+  }, [picked]);
+  const state = ttl && snap ? cacheState(items, snap.turns, ttl.secs) : null;
+  const left = state ? state.expires - Date.now() : 0;
+  useEffect(() => {
+    if (!state || left <= 0) return;
+    const t = setTimeout(() => tick((n) => n + 1), left + 50);
+    return () => clearTimeout(t);
+  }, [state?.expires]);
+  if (!state || !ttl || left > 0) return null;
+  const text = state.tokens !== undefined ? `Cache expired, this sends ~${tok(state.tokens)} uncached tokens` : "Cache expired, this sends the whole context uncached";
+  const title = [
+    `Last model call ${new Date(state.expires - ttl.secs * 1000).toLocaleString()}; cache lived ${dur(ttl.secs * 1000)} (${ttl.note}).`,
+    state.tokens !== undefined ? `~${state.tokens.toLocaleString()} tokens: input of the last model call.` : "Token count unknown: last turn predates last_input_tokens.",
+  ].join("\n");
+  return { text, title };
+}
 
 /** anchor: history index, as data-at for scrolling to a search hit. */
 function Row({ anchor, ...props }: RowProps & { anchor?: number }) {
@@ -715,19 +762,30 @@ function SentAt({ iso }: { iso: string }) {
   return <span className="shrink-0 px-1.5 text-[11px] text-faint" title={d.toLocaleString()}>{stamp(d)}</span>;
 }
 
-/** Model · tokens (cached) · duration of a reply's turn, in the hover bar; provider only in the tooltip. */
+/** Model · tokens (cached, or a red no-cache note) · duration of a reply's turn, in the hover bar; provider only in the tooltip. */
 function TurnInfo({ t }: { t: TurnModel }) {
-  const parts = [t.model];
-  if (t.input !== undefined && t.output !== undefined) parts.push(`${tok(t.input)} in${t.cached ? ` (${tok(t.cached)} cached)` : ""} · ${tok(t.output)} out`);
-  if (t.ms !== undefined) parts.push(dur(t.ms));
+  const tokens = t.input !== undefined && t.output !== undefined;
   const title = [
     `Model: ${t.provider} · ${t.model}`,
     t.input !== undefined && `Input: ${t.input.toLocaleString()} tokens, summed over every model call this turn${t.cached !== undefined ? ` (${t.cached.toLocaleString()} cached)` : ""}`,
+    t.last !== undefined && `Last model call: ${t.last.toLocaleString()} input tokens (what the next turn re-sends)`,
     t.output !== undefined && `Output: ${t.output.toLocaleString()} tokens`,
     (t.subInput !== undefined || t.subOutput !== undefined) && `Of which subagents: ${(t.subInput ?? 0).toLocaleString()} in · ${(t.subOutput ?? 0).toLocaleString()} out`,
     t.ms !== undefined && `Turn took ${dur(t.ms)} (send to done)`,
   ].filter(Boolean).join("\n");
-  return <span className="shrink-0 whitespace-nowrap px-1.5 font-mono text-[11px] text-faint" title={title}>{parts.join(" · ")}</span>;
+  return (
+    <span className="shrink-0 whitespace-nowrap px-1.5 font-mono text-[11px] text-faint" title={title}>
+      {t.model}
+      {tokens && (
+        <>
+          {` · ${tok(t.input!)} in `}
+          {t.cached ? `(${tok(t.cached)} cached)` : <span className="text-err-light">(no cached tokens)</span>}
+          {` · ${tok(t.output!)} out`}
+        </>
+      )}
+      {t.ms !== undefined && ` · ${dur(t.ms)}`}
+    </span>
+  );
 }
 
 /** Info icon next to the header title: what the auto-titler (titler agent) spent naming this conversation. Click toggles (touch has no hover). */
