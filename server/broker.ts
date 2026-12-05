@@ -7,7 +7,7 @@ import { generateTitle, TITLE_PREFIX } from "./title";
 import { frameReset, limitedUntil, noteFrameReset, onUsage, planResume, pollUsage, startUsagePoller, usage, type FrameReset, type LimitFrame } from "./usage";
 import { search } from "./search";
 import { previewText } from "../shared/attachments";
-import { issueSummary } from "../shared/todos";
+import { issueSummary, messageIssue } from "../shared/todos";
 import { keepSubagentEvent } from "../shared/subagent";
 import { doneUsage, errorText, grownIdle, rateLimited } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
@@ -159,6 +159,7 @@ function toConversation(id: string, s: GatewaySession | undefined): Conversation
     status,
     error: c?.error ?? null,
     preview: state.previews[id] ?? null,
+    issue: state.issues[id] ?? null,
     archived: id in state.archived,
     unread: !!s && status !== "running" && s.last_activity > (state.seen[id] ?? "") && !viewed(id),
     titleError: c?.titleError ?? null,
@@ -222,7 +223,7 @@ function refresh() {
         console.debug(`broker: ${id}: history grew outside a turn here, pushing a fresh snapshot`);
         void pushSnapshot(id).catch((e) => console.error(`broker: snapshot ${id}:`, msg(e)));
       }
-      backfillPreviews();
+      backfillFirst();
       backfillTitles();
       listError = null;
       listDown = false;
@@ -249,12 +250,13 @@ function forgetIfRecreated(s: GatewaySession) {
   const known = state.created[id];
   if (known === s.created_at) return;
   if (known) {
-    console.log(`broker: ${id} recreated (created ${known} -> ${s.created_at}): dropping its archive, title and preview state`);
+    console.log(`broker: ${id} recreated (created ${known} -> ${s.created_at}): dropping its archive, title, preview and issue state`);
     delete state.archived[id];
     delete state.titled[id];
     delete state.channelTitles[id];
     delete state.titleRuns[id];
     delete state.previews[id];
+    delete state.issues[id];
     titleFailedAt.delete(id);
     const c = convs.get(id);
     if (c) c.titleError = null;
@@ -263,23 +265,46 @@ function forgetIfRecreated(s: GatewaySession) {
   save();
 }
 
-// Unnamed sessions started elsewhere (or before someclaw kept previews): first user message as the preview.
-const previewing = new Set<string>();
-function backfillPreviews() {
+/** First message of a conversation started here (sent, queued or scheduled): its preview and the issue it's about. */
+function noteFirst(id: string, text: string) {
+  if (session(id)?.message_count) return;
+  state.previews[id] ??= preview(text);
+  // Only a found issue is final here: a queued first message can still be taken back; the backfill settles "none".
+  const issue = messageIssue(text);
+  if (issue && !state.issues[id]) {
+    state.issues[id] = issue;
+    console.log(`broker: ${id}: started from issue ${issue.repo}#${issue.number}`);
+  }
+}
+
+// Once per session, from its first user message: the preview of unnamed sessions started elsewhere (or before someclaw
+// kept previews) and the issue a conversation was started from (sessions from before someclaw kept those). A few at a
+// time: the first run after an upgrade covers every session; the next polls pick up the rest.
+const BACKFILL_PARALLEL = 4;
+const backfilling = new Set<string>();
+function backfillFirst() {
   for (const s of sessions) {
+    if (backfilling.size >= BACKFILL_PARALLEL) return;
     const id = s.session_id;
-    if (s.name || state.previews[id] || !s.message_count || previewing.has(id)) continue;
-    previewing.add(id);
+    const wantPreview = !s.name && !state.previews[id];
+    const wantIssue = !s.channel_id && !(id in state.issues);
+    if (!s.message_count || backfilling.has(id) || (!wantPreview && !wantIssue)) continue;
+    backfilling.add(id);
     history(id)
       .then((h) => {
         const first = h.find((m) => m.role === "user");
-        if (!first) return;
-        state.previews[id] = preview(first.content);
+        if (wantPreview && first) state.previews[id] = preview(first.content);
+        if (wantIssue) {
+          const issue = first ? messageIssue(first.content) : null;
+          state.issues[id] = issue;
+          if (issue) console.log(`broker: ${id}: started from issue ${issue.repo}#${issue.number} (backfill)`);
+          else console.debug(`broker: ${id}: not started from an issue`);
+        }
         save();
         broadcastList();
       })
-      .catch((e) => console.error(`broker: preview ${id}:`, msg(e)))
-      .finally(() => previewing.delete(id));
+      .catch((e) => console.error(`broker: backfill ${id}:`, msg(e)))
+      .finally(() => backfilling.delete(id));
   }
 }
 
@@ -636,7 +661,7 @@ function begin(c: Conv, text: string | null, extra: { next_turn?: true } = {}) {
   if (text !== null) {
     const time = new Date(c.startedAt).toISOString();
     state.inflight[c.id] = { text, startedAt: c.startedAt, time };
-    if (!session(c.id)?.message_count) state.previews[c.id] ??= preview(text);
+    noteFirst(c.id, text);
     save();
     record(c, { type: "user", content: text, time, ...extra });
   }
@@ -935,7 +960,7 @@ async function channelSend(c: Conv, text: string, fail: Fail): Promise<string | 
   }
   const running = c.status === "running" && !c.finishing;
   console.log(`broker: ${c.id}: message ${m.message_id} accepted by ${c.channel} (turn running: ${!!m.turn_running}, following: ${running})`);
-  if (!session(c.id)?.message_count) state.previews[c.id] ??= preview(text);
+  noteFirst(c.id, text);
   if (running || m.turn_running) {
     if (!running) {
       begin(c, null);
@@ -1204,7 +1229,7 @@ function queueMessage(id: string, text: string) {
     const at = new Date(Date.parse(reset.at) + RESUME_MARGIN_MS).toISOString();
     const why = reset.window ? `${reset.window} usage at 100%, resets ${reset.at}` : `rate limited until ${reset.at} (gateway 429)`;
     state.resume[id] = { at, reason: `${why}: queued until then`, attempt: 0, max: MAX_RESUME_ATTEMPTS, ...(reset.window && { window: reset.window }), queued: [text], queuedOnly: true };
-    if (!session(id)?.message_count) state.previews[id] ??= preview(text);
+    noteFirst(id, text);
     armResume(id);
   }
   save();
@@ -1267,7 +1292,7 @@ function schedule(id: string, text: string, window: string) {
   const list = (state.scheduled[id] ??= []);
   list.push({ text, at: new Date(at).toISOString(), window, label: w.label });
   list.sort((a, b) => a.at.localeCompare(b.at));
-  if (!session(id)?.message_count) state.previews[id] ??= preview(text);
+  noteFirst(id, text);
   save();
   console.log(`broker: ${id}: message scheduled for the ${window} reset, ${list.at(-1)!.at}`);
   armScheduled(id);
