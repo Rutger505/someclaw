@@ -41,7 +41,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [route, setRoute] = useState(hashId);
   const [freshId, setFreshId] = useState(() => localStorage.getItem("fresh") ?? "");
   const openId = route ?? freshId;
-  const { list, listError, snap, link, errors, dismissError, send, deliver, usage, found, search, fresh } = useBroker(openId, onUnauthorized);
+  const { list, listError, snap, link, errors, dismissError, send, deliver, usage, limits, found, search, fresh } = useBroker(openId, onUnauthorized);
   useEffect(() => setFreshId(fresh), [fresh]);
   /** Search hit to scroll to once that conversation's history is in; n: a repeat click scrolls again. */
   const [jump, setJump] = useState<{ id: string; at: number; n: number } | null>(null);
@@ -174,6 +174,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
           <Sidebar
             ref={side}
             usage={usage}
+            limits={limits}
             found={found}
             onSearch={search}
             onJump={(id, at) => {
@@ -195,7 +196,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
         </div>
       )}
       <div className="flex h-full min-w-0 flex-1 flex-col">
-        <ReloadBanner busy={!!list?.some((c) => c.status === "running")} />
+        <ReloadBanner busy={!!list?.some((c) => c.status === "running" && !c.parked)} />
         <Chat
           ref={chat}
           id={openId}
@@ -204,6 +205,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
           send={send}
           deliver={deliver}
           usage={usage}
+          limits={limits}
           jump={jump?.id === openId ? jump : null}
           onDraft={setDraftEmpty}
           onToggleSidebar={() => setSidebar((x) => !x)}

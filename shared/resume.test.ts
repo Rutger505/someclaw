@@ -3,6 +3,8 @@ import { attachKind, interruptedCalls, queuedSteers } from "./resume";
 
 test("attached head kinds", () => {
   expect(attachKind({ type: "attached", running: false }, undefined)).toBe("ended");
+  expect(attachKind({ type: "attached", running: false, pending: true, turn_id: "t", rate_limit_wait: { resume_at: "2026-12-06T15:00:00Z" } }, undefined)).toBe("parked");
+  expect(attachKind({ type: "attached", running: false, pending: true }, undefined)).toBe("ended");
   expect(attachKind({ type: "attached", running: true, pending: true, resumed: true, attempt: 1 }, undefined)).toBe("pending");
   expect(attachKind({ type: "attached", running: true, replayed: 4 }, undefined)).toBe("fresh");
   expect(attachKind({ type: "attached", running: true, resumed: true, attempt: 1 }, undefined)).toBe("resumed");

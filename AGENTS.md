@@ -19,7 +19,7 @@ Custom ZeroClaw web UI, always agent `rocky`. Architecture, install, deploy inte
 - `bun run check` and `bun test` must pass before committing.
 - **e2e** (headless Chromium + puppeteer-core): token from a test pairing, set localStorage `zeroclaw_token` + an e2e session id, never a real session. Delete e2e sessions after (`DELETE /api/sessions/<id>`). Test pairings leave a paired device behind.
 - Firefox drops files from synthetic ClipboardEvents: e2e paste there via `navigator.clipboard.write` + Ctrl+V.
-- Rate limit without a real limit: `SOMECLAW_USAGE_FILE=<fake usage json>` on the dev server; the poll caches, restart dev after editing it. "Send now" at a full window only shows with extra usage available. Auto-resume of a rate-limited turn: reset from the 429 frame's `reset_at` (zeroclaw-patches 0012), else the usage endpoint, else 5 min; max 3 attempts.
+- Rate limit without a real limit: `SOMECLAW_USAGE_FILE=<fake usage json>` on the dev server; the poll caches, restart dev after editing it. "Send now" at a full window only shows with extra usage available. Holds are per provider (`shared/limits.ts`): Anthropic windows only for `anthropic.*`. ZeroClaw parks + resumes 429 turns itself (zeroclaw-patches 0020, `rate_limit_wait`); someclaw never resends them.
 
 ## Deploy
 - Merge into main (main checkout), then `bin/deploy` (~3 s): pushes main, runs `someclaw-update.service` now, checks live checkout + service. The 1-min timer only catches pushes made elsewhere.

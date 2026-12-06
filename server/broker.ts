@@ -4,7 +4,8 @@ import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { AGENT, api, chatSocket, GatewayError, gatewayDown, tokenValid, truncateSession, type GatewaySession } from "./gateway";
 import { appendTools, appendTurn, readTools, readTurns, save, state, truncateTools, truncateTurns } from "./state";
 import { generateTitle, TITLE_PREFIX } from "./title";
-import { frameReset, limitedUntil, noteFrameReset, onUsage, planResume, pollUsage, startUsagePoller, usage, type FrameReset, type LimitFrame } from "./usage";
+import { onUsage, pollUsage, startUsagePoller, usage } from "./usage";
+import { anthropic, dropTurnResumes, holdFor, parseLimits, parseParked } from "../shared/limits";
 import { search } from "./search";
 import { previewText } from "../shared/attachments";
 import { issueSummary, messageIssue } from "../shared/todos";
@@ -14,7 +15,6 @@ import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
 import { channelCommand } from "../shared/commands";
 import { applySteer, carriedSteers, inRecentHistory, keptChannels, missingAfterReplay, OPEN_REFUSALS, reconnectDelay, refusalText, SEND_REFUSALS, shown } from "../shared/channel";
 import {
-  RESUME_TEXT,
   parseCron,
   parseCronJob,
   parseFork,
@@ -28,6 +28,9 @@ import {
   type Conversation,
   type GatewayEvent,
   type HistoryMessage,
+  type Limits,
+  type Parked,
+  type ProviderLimit,
   type Resume,
   type ServerMsg,
 } from "../shared/protocol";
@@ -69,6 +72,10 @@ type Conv = {
   attachTries?: number;
   /** Killed turn waiting for ZeroClaw to resume it (`attached` with `pending`). */
   resumePending?: boolean;
+  /** Turn ZeroClaw parked on a provider 429 (rate_limit_wait, zeroclaw-patches 0020): still "running", resumes itself. */
+  parked?: Parked;
+  /** Fires a while after parked.resume_at: no resumed turn seen by then, look again (attach / recover). */
+  parkTimer?: Timer;
   /** Resume attempt followed and where its frames start in turn/tools: a reattach to the same attempt drops what's after. */
   resumeMark?: { attempt: number; turn: number; tools: number };
   /** Steers sent this turn, and how many ZeroClaw answered with `steer_queued` (the last ones: shared/resume.ts).
@@ -165,6 +172,7 @@ function toConversation(id: string, s: GatewaySession | undefined): Conversation
     titleError: c?.titleError ?? null,
     titleRuns: state.titleRuns[id] ?? [],
     resume: status === "waiting" ? resume : null,
+    parked: (c?.status === "running" && c.parked) || null,
     outbox: state.outbox[id] ?? null,
     scheduled: state.scheduled[id] ?? [],
   };
@@ -209,10 +217,17 @@ function refresh() {
       if (!token) throw new Error("no gateway token yet: open someclaw in a browser and pair");
       const [all, running] = await Promise.all([
         api<{ sessions: GatewaySession[] }>(token, "/api/sessions"),
-        api<{ sessions: { session_id: string }[] }>(token, "/api/sessions/running"),
+        api<{ sessions: { session_id: string; parked?: boolean; resume_at?: string }[] }>(token, "/api/sessions/running"),
       ]);
       sessions = all.sessions.filter((s) => s.agent_alias === AGENT && !s.session_id.startsWith(TITLE_PREFIX));
       runningElsewhere = new Set(running.sessions.map((s) => s.session_id).filter((id) => convs.get(id)?.status !== "running"));
+      // parked on a 429 (zeroclaw-patches 0020) and not followed here: follow it, so the resumed run streams in
+      for (const r of running.sessions) if (r.parked && runningElsewhere.has(r.session_id) && session(r.session_id)) {
+        runningElsewhere.delete(r.session_id);
+        adoptParked(r.session_id, r.resume_at);
+      }
+      void refreshLimits();
+      void loadDefaultModel();
       for (const s of sessions) {
         forgetIfRecreated(s);
         // First sighting counts as seen: only activity after that is unread.
@@ -464,6 +479,7 @@ function onFrame(c: Conv, m: GatewayEvent) {
   // Broadcast to every open gateway socket: a run finished. ZeroClaw delivers it itself (session_appended).
   if (m.type === "cron_result") return;
   if (m.type === "session_appended") return appended(c.id, m);
+  if (m.type === "rate_limit_wait") return parkedFrame(c, m);
   if (c.status !== "running" || c.finishing) {
     // queued steer's turn starting on this socket while the last one finishes: replayed once it's set up
     if (c.queuedNext.length) return void c.early.push(m);
@@ -497,7 +513,6 @@ function onFrame(c: Conv, m: GatewayEvent) {
     c.done = m;
     c.doneAt = Date.now();
     if (m.resumed) console.log(`broker: ${c.id}: resumed turn done (attempt ${m.attempt})`);
-    resumeAttempts.delete(c.id);
     finish(c, "idle");
   }
   else if (m.type === "aborted") finish(c, "idle", null, true);
@@ -506,14 +521,9 @@ function onFrame(c: Conv, m: GatewayEvent) {
     // raw frame, so rate-limit/quota errors can be matched on later (journalctl --user -u someclaw | grep gateway-error)
     console.error(`broker: gateway-error ${c.id}: ${JSON.stringify(m)}`);
     const error = errorText(m);
-    // turn_timeout (zeroclaw-patches 0014): ZeroClaw cancelled it at its wall clock, never auto-resumed
-    const limited = rateLimited(m);
-    const reset = limited ? frameReset(m as LimitFrame) : null;
-    if (reset) noteFrameReset(reset);
-    finish(c, "error", error).then(() => {
-      // channel turns: the channel's own retry/resume handles it, a resume message would be a new WhatsApp-side turn
-      if (limited && !c.channel) scheduleResume(c.id, reset);
-    });
+    // ZeroClaw parks 429s itself (rate_limit_wait); a rate-limit error means it gave up (max parks): nothing resent here
+    if (rateLimited(m)) console.warn(`broker: ${c.id}: still rate limited after ZeroClaw's waits${c.parked ? ` (${c.parked.provider}, ${c.parked.park}/${c.parked.max_parks})` : ""}, turn failed`);
+    void finish(c, "error", error);
   }
 }
 
@@ -566,6 +576,8 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   c.steers = [];
   c.queuedCount = 0;
   c.recovering = c.resumePending = false;
+  c.parked = undefined;
+  clearTimeout(c.parkTimer);
   c.attaching = c.attached = false;
   c.replay = c.attachTries = 0;
   c.resumeMark = c.expectUntil = undefined;
@@ -655,6 +667,8 @@ function begin(c: Conv, text: string | null, extra: { next_turn?: true } = {}) {
   c.startedAt = Date.now();
   c.done = c.doneAt = undefined;
   c.attached = c.recovering = c.resumePending = false;
+  c.parked = undefined;
+  clearTimeout(c.parkTimer);
   c.attachTries = 0;
   c.steers = [];
   c.queuedCount = 0;
@@ -787,6 +801,7 @@ function onChannelEvent(c: Conv, m: GatewayEvent) {
       return console.warn(`broker: ${c.id}: ${refusalText(m)}`);
   }
   if (c.finishing) return void c.early.push(m);
+  if (m.type === "rate_limit_wait") return parkedFrame(c, m);
   if (m.type === "attached") return onChannelAttached(c, m);
   if (c.status !== "running" || !c.channelTurn) {
     if (m.type === "channel_notice" && c.status === "running") {
@@ -824,6 +839,16 @@ function channelSteer(c: Conv, m: GatewayEvent) {
 
 function onChannelAttached(c: Conv, m: GatewayEvent) {
   clearTimeout(c.startTimer);
+  const parked = !m.running && m.pending ? parseParked(m.rate_limit_wait as GatewayEvent, m.turn_id) : null;
+  if (parked) {
+    // parked on a 429 (zeroclaw-patches 0020): the socket gets `attached` running once ZeroClaw resumes it
+    if (c.status !== "running") begin(c, null);
+    c.channelTurn = parked.turn_id;
+    c.startChecks = 0;
+    c.replay = 0;
+    if (!onParked(c, parked, "attach")) armParkCheck(c);
+    return void pushSnapshot(c.id).catch((e) => console.error(`broker: snapshot ${c.id}:`, msg(e)));
+  }
   if (!m.running) {
     if (c.status !== "running") return;
     // our attach: nothing runs. Waiting for the start of an accepted message: ask again a bit later.
@@ -840,7 +865,8 @@ function onChannelAttached(c: Conv, m: GatewayEvent) {
   }
   const attempt = Number(m.attempt) || 0;
   let note: string | null = null;
-  if (c.status === "running" && c.channelTurn === id) {
+  if (c.status === "running" && c.channelTurn === id && c.parked) unparked(c, attempt);
+  else if (c.status === "running" && c.channelTurn === id) {
     const mark = c.resumeMark;
     if (!mark || mark.attempt === attempt) {
       // same run again (socket reopened, or our attach): its replay has every step since the mark
@@ -1087,6 +1113,16 @@ function onAttached(c: Conv, m: GatewayEvent) {
   c.attaching = false;
   if (c.status !== "running" || c.finishing) return console.warn(`broker: attached frame for idle ${c.id}, dropped`);
   const kind = attachKind(m, c.resumeMark?.attempt);
+  if (kind === "parked") {
+    // parked on a 429: the socket stays attached, `attached` running follows once ZeroClaw resumes it
+    c.recovering = false;
+    c.attached = true;
+    c.replay = 0;
+    const p = parseParked(m.rate_limit_wait as GatewayEvent, m.turn_id);
+    if (!p) console.warn(`broker: ${c.id}: parked attach without usable rate_limit_wait: ${JSON.stringify(m)}`);
+    else if (!onParked(c, p, "attach")) armParkCheck(c);
+    return void pushSnapshot(c.id);
+  }
   if (kind === "ended") {
     // ended in between (or never resumed): the history tells
     c.recovering = true;
@@ -1095,7 +1131,8 @@ function onAttached(c: Conv, m: GatewayEvent) {
   c.recovering = false;
   c.attached = true;
   const attempt = Number(m.attempt) || 0;
-  if (kind === "fresh") {
+  if (c.parked && m.resumed) unparked(c, attempt);
+  else if (kind === "fresh") {
     // the replay has every step
     const prompt = c.turn[0]?.type === "user" ? c.turn[0] : undefined;
     c.turn = prompt ? [prompt] : [];
@@ -1113,6 +1150,12 @@ function onAttached(c: Conv, m: GatewayEvent) {
       c.tools.push(e);
     }
     c.resumeMark = { attempt, turn: c.turn.length, tools: c.tools.length };
+  }
+  if (c.parked) {
+    // running again without `resumed` (unexpected): whatever it is, not parked anymore
+    console.warn(`broker: ${c.id}: parked turn ${c.parked.turn_id} running again (${kind}), no longer parked`);
+    c.parked = undefined;
+    clearTimeout(c.parkTimer);
   }
   c.resumePending = kind === "pending";
   c.replay = kind === "pending" ? 0 : Number(m.replayed) || 0;
@@ -1144,47 +1187,183 @@ function recoverInflight() {
   }
 }
 
-// ---------- auto-resume after rate limits ----------
-// ZeroClaw gives up on a 429 within seconds. Reset time: the error frame's `reset_at` (zeroclaw-patches 0012), else
-// Anthropic's usage endpoint (server/usage.ts), else a short fixed retry. Hard cap on attempts either way,
-// we don't keep hammering on our own guesses. Waits survive restarts (state.resume).
+// ---------- rate limits (zeroclaw-patches 0020) ----------
+// ZeroClaw parks a turn that hits a provider 429 (`rate_limit_wait`, terminal for that socket's turn) and resumes it
+// itself at resume_at, up to max_parks times, then fails it (RATE_LIMITED error). The broker only follows: the turn stays
+// "running" with `parked`, the socket attaches (`attached` pending + rate_limit_wait) and gets the resumed turn's frames.
+// Never resent from here. Limits are per provider ref; someclaw only holds new messages of a conversation whose own
+// provider is limited (holdFor): Anthropic plan windows for anthropic.*, ZeroClaw's 429s (GET /api/rate-limits) per ref.
 
-const RESUME_MARGIN_MS = 20_000; // after the reported reset (rounded to the minute: shown times stay hh:00)
-const FALLBACK_RETRY_MS = 5 * 60_000; // no reset time (no frame reset_at; short limit, or usage endpoint failed)
-const MAX_RESUME_ATTEMPTS = 3;
+const RESUME_MARGIN_MS = 20_000; // after a usage window's reported reset (rounded to the minute: shown times stay hh:00)
 const MAX_TIMER_MS = 2 ** 31 - 1;
-const resumeTimers = new Map<string, Timer>();
-const resumeAttempts = new Map<string, number>();
+const PARK_GRACE_MS = 60_000; // after resume_at without a resumed turn: look again
+const LIMITS_STALE_MS = 30_000;
+const DEFAULT_MODEL_STALE_MS = 5 * 60_000;
 
-/** frame: reset from the 429 error frame, null when it had none (resumes from an older gateway, unknown). */
-async function scheduleResume(id: string, frame: FrameReset | null = null) {
-  if (id in state.archived) return console.log(`broker: resume ${id}: archived, not resuming`);
-  const attempt = (resumeAttempts.get(id) ?? 0) + 1;
-  if (attempt > MAX_RESUME_ATTEMPTS) {
-    console.error(`broker: resume ${id}: still rate-limited after ${MAX_RESUME_ATTEMPTS} attempts, giving up`);
-    resumeAttempts.delete(id);
-    const c = convs.get(id);
-    if (c && c.status === "error") {
-      c.error = `${c.error ?? "rate limited"} (auto-resume gave up after ${MAX_RESUME_ATTEMPTS} attempts)`;
-      broadcastList();
+let limits: Limits = { providers: [], error: null };
+let limitsAt = 0;
+let limitsPoll: Promise<void> | null = null;
+let limitsMissing = false; // gateway without GET /api/rate-limits (< 0020): logged once
+
+/** ZeroClaw's per-provider 429 limits, at most LIMITS_STALE_MS old (force: now). Never throws. */
+function refreshLimits(force = false): Promise<void> {
+  if (!force && Date.now() - limitsAt < LIMITS_STALE_MS) return limitsPoll ?? Promise.resolve();
+  return (limitsPoll ??= (async () => {
+    limitsAt = Date.now();
+    const before = JSON.stringify(limits);
+    try {
+      if (!state.token) throw new Error("no gateway token");
+      const body = await api<unknown>(state.token, "/api/rate-limits");
+      limits = { providers: parseLimits(body), error: null };
+      limitsMissing = false;
+    } catch (e) {
+      if (e instanceof GatewayError && e.status === 404) {
+        if (!limitsMissing) console.warn("broker: gateway has no /api/rate-limits (needs zeroclaw-patches 0020): only Anthropic usage windows hold messages");
+        limitsMissing = true;
+        limits = { providers: [], error: null };
+      } else {
+        if (limits.error !== msg(e)) console.error(`broker: rate limits: ${msg(e)}`);
+        limits = { ...limits, error: msg(e) };
+      }
+    } finally {
+      limitsPoll = null;
     }
-    return;
+    if (JSON.stringify(limits) !== before) {
+      console.log(`broker: provider limits now ${limits.providers.map((p) => `${p.provider} until ${p.resume_at}`).join(", ") || "none"}`);
+      broadcastUsage();
+    }
+  })());
+}
+
+/** A rate_limit_wait seen before the next poll: holds that provider right away. */
+function noteLimit(p: Parked) {
+  const rest = limits.providers.filter((l) => l.provider !== p.provider);
+  const l: ProviderLimit = { provider: p.provider, resume_at: p.resume_at, ...(p.window && { window: p.window }) };
+  limits = { ...limits, providers: [...rest, l] };
+  broadcastUsage();
+}
+
+function broadcastUsage() {
+  const m: ServerMsg = { type: "usage", usage: usage(), limits };
+  for (const ws of clients) send(ws, m);
+}
+
+let defaultModel: string | null = null;
+let defaultModelAt = 0;
+/** rocky's default provider ref (agents.rocky.model_provider), what the model picker shows as default. */
+async function loadDefaultModel(force = false) {
+  if (!state.token || (!force && Date.now() - defaultModelAt < DEFAULT_MODEL_STALE_MS)) return;
+  defaultModelAt = Date.now();
+  try {
+    const { value } = await api<{ value: unknown }>(state.token, `/api/config/prop?path=agents.${AGENT}.model_provider`);
+    const ref = typeof value === "string" && value ? value : null;
+    if (ref !== defaultModel) console.log(`broker: ${AGENT}'s default provider: ${ref ?? "none"}`);
+    defaultModel = ref;
+  } catch (e) {
+    console.error(`broker: default provider of ${AGENT}: ${msg(e)}`);
   }
-  resumeAttempts.set(id, attempt);
-  const plan = await planResume(frame);
-  const { window } = plan;
-  const at = plan.reset !== null ? Math.max(plan.reset, Date.now()) + RESUME_MARGIN_MS : Date.now() + FALLBACK_RETRY_MS;
-  const reason = plan.reset !== null ? plan.reason : `${plan.reason}: retry in 5 min`;
-  if (plan.source === "fallback") console.warn(`broker: resume ${id}: no reset time (${plan.reason}), fixed retry`);
-  else console.log(`broker: resume ${id}: reset time from ${plan.source === "frame" ? "the gateway's 429 frame" : "the usage endpoint"}`);
-  if (convs.get(id)?.status === "running" || id in state.archived) return; // new turn or archived meanwhile
-  const queued = takeOutbox(id);
-  state.resume[id] = { at: new Date(at).toISOString(), reason, attempt, max: MAX_RESUME_ATTEMPTS, ...(window && { window }), ...(queued.length && { queued }) };
-  save();
-  console.log(`broker: resume ${id} at ${state.resume[id].at} (attempt ${attempt}/${MAX_RESUME_ATTEMPTS}): ${reason}`);
-  armResume(id);
+}
+
+/** Provider ref a conversation's next turn runs on; null = unknown (default not loaded). Channel threads: the agent's
+ * default (model_provider ignored there). */
+const providerOf = (id: string) => (channelOf(id) ? null : state.models[id]) ?? defaultModel;
+
+/** rate_limit_wait on a gateway socket: the owner gets it (maybe twice: turn frame + session event), other sockets of
+ * the session as session event (turn started elsewhere: followed from now on). */
+function parkedFrame(c: Conv, m: GatewayEvent) {
+  const p = parseParked(m);
+  if (!p) return console.warn(`broker: ${c.id}: unusable rate_limit_wait ${JSON.stringify(m)}`);
+  // last turn still finishing: the list poll adopts this one once it's done (adoptParked)
+  if (c.finishing) return console.log(`broker: ${c.id}: turn ${p.turn_id} parked while the last one finishes, left to the list poll`);
+  if (c.status !== "running") {
+    console.log(`broker: ${c.id}: turn ${p.turn_id} started elsewhere is parked, following it`);
+    begin(c, null);
+  }
+  if (c.channel) {
+    if (c.channelTurn && c.channelTurn !== p.turn_id) console.warn(`broker: ${c.id}: parked channel turn ${p.turn_id} isn't the followed ${c.channelTurn}, following it`);
+    c.channelTurn = p.turn_id;
+  }
+  if (!onParked(c, p, "frame")) return;
+  if (c.channel) return; // the channel socket follows every turn of its session by itself
+  // the socket's turn ended: attach (a fresh socket) to get the resumed run's frames
+  c.attachTries = 0;
+  c.recovering = false;
+  void attach(c);
+}
+
+/** Records a park (once per turn + park number). False: seen already. */
+function onParked(c: Conv, p: Parked, via: string): boolean {
+  noteLimit(p);
+  void refreshLimits(true);
+  if (c.parked?.turn_id === p.turn_id && c.parked.park === p.park) {
+    console.debug(`broker: ${c.id}: rate_limit_wait for turn ${p.turn_id} again (${via}), already parked`);
+    c.parked = p;
+    return false;
+  }
+  c.parked = p;
+  c.resumePending = false;
+  console.log(`broker: ${c.id}: turn ${p.turn_id} parked by ZeroClaw on ${p.provider} 429${p.window ? ` (${p.window})` : ""}, resumes ${p.resume_at} (wait ${p.park}/${p.max_parks}, via ${via})`);
+  const n: GatewayEvent = { type: "notice", message: `${p.provider} rate limit${p.window ? ` (${p.window})` : ""}: ZeroClaw parked the turn, resumes ${p.resume_at} (wait ${p.park}/${p.max_parks})` };
+  record(c, n);
+  c.tools.push(n);
+  armParkCheck(c);
+  broadcastList();
+  return true;
+}
+
+/** Parked turn resumed (`attached` running): the parked run's steps stay, the replay is the resumed run's. */
+function unparked(c: Conv, attempt: number) {
+  const p = c.parked!;
+  c.parked = undefined;
+  clearTimeout(c.parkTimer);
+  const closed = interruptedCalls(c.tools);
+  const n: GatewayEvent = { type: "notice", message: `${p.provider} limit reset: ZeroClaw resumed the turn (wait ${p.park}/${p.max_parks})` };
+  for (const e of [...closed, n]) {
+    record(c, e);
+    c.tools.push(e);
+  }
+  c.resumeMark = { attempt, turn: c.turn.length, tools: c.tools.length };
+  console.log(`broker: ${c.id}: parked turn ${p.turn_id} resumed (wait ${p.park}/${p.max_parks}, attempt ${attempt})`);
   broadcastList();
 }
+
+/** Still parked a while after resume_at (missed `attached`, socket trouble): ask again. */
+function armParkCheck(c: Conv) {
+  clearTimeout(c.parkTimer);
+  const p = c.parked;
+  if (!p) return;
+  const delay = Math.min(Math.max(0, Date.parse(p.resume_at) - Date.now()) + PARK_GRACE_MS, MAX_TIMER_MS);
+  c.parkTimer = setTimeout(() => {
+    if (c.parked !== p || c.status !== "running" || c.finishing) return;
+    if (Date.parse(p.resume_at) + PARK_GRACE_MS > Date.now()) return armParkCheck(c); // timer capped
+    console.warn(`broker: ${c.id}: parked turn ${p.turn_id} not resumed ${PARK_GRACE_MS / 1000} s after ${p.resume_at}, asking the gateway`);
+    if (c.channel) {
+      if (c.up?.readyState === WebSocket.OPEN) c.up.send(JSON.stringify({ type: "attach" }));
+      else upstream(c).catch(() => {}); // channelClosed() retries; session_start then attaches
+    } else if (!c.recovering) {
+      c.recovering = true;
+      c.attachTries = 0;
+      void recover(c);
+    }
+    armParkCheck(c); // and again later, until it resumes or ends
+  }, delay);
+}
+
+/** Parked turn found running on the gateway (list poll) without being followed here: someclaw restarted, or started
+ * elsewhere (cron, dashboard, WhatsApp). Attaching gets its park details and, later, the resumed run. */
+function adoptParked(id: string, resumeAt: string | undefined) {
+  const c = conv(id);
+  console.log(`broker: ${id}: parked turn on the gateway (resumes ${resumeAt ?? "?"}), following it`);
+  begin(c, null);
+  if (session(id)?.channel_id) {
+    upstream(c).then(() => armStartCheck(c), () => {}); // failures: channelClosed() retries
+    return;
+  }
+  c.recovering = true;
+  void recover(c);
+}
+
+const resumeTimers = new Map<string, Timer>();
 
 function armResume(id: string) {
   clearTimeout(resumeTimers.get(id));
@@ -1197,47 +1376,46 @@ function armResume(id: string) {
   );
 }
 
+/** Held messages go out (reset reached, or "send now"): the first now without asking holdFor again, the rest one
+ * turn each after it (outbox). */
 function resumeNow(id: string) {
+  clearTimeout(resumeTimers.get(id));
   resumeTimers.delete(id);
-  if (!state.resume[id]) return;
-  if (id in state.archived && !state.resume[id].queuedOnly) return void cancelResume(id); // waits from before archiving existed
   const r = state.resume[id];
-  resumeAttempts.set(id, Math.max(resumeAttempts.get(id) ?? 0, r.attempt));
+  if (!r) return;
   delete state.resume[id];
-  // The resume (or the first queued message) now, the rest one turn each after it.
-  const queued = [...(r.queued ?? [])];
-  const first = r.queuedOnly ? queued.shift() : RESUME_TEXT;
-  if (queued.length) state.outbox[id] = { items: [...queued, ...(state.outbox[id]?.items ?? [])], held: null };
+  const [first, ...rest] = r.queued ?? [];
+  if (rest.length) state.outbox[id] = { items: [...rest, ...(state.outbox[id]?.items ?? [])], held: null };
   save();
-  console.log(`broker: resuming ${id}${r.queued?.length ? ` with ${r.queued.length} queued message(s), one turn each` : ""}`);
-  const c = conv(id);
+  console.log(`broker: ${id}: ${r.queued?.length ?? 0} held message(s) go out one turn each (${r.provider ?? "provider unknown"}, ${r.source ?? "usage"} hold)`);
   if (!first) return kick(id);
-  if (c.status === "running" || c.finishing) {
-    // a turn started meanwhile: everything goes after it
-    state.outbox[id] = { items: [...(r.queuedOnly ? [first] : []), ...(state.outbox[id]?.items ?? [])], held: null };
-    if (!state.outbox[id].items.length) delete state.outbox[id];
+  const c = conv(id);
+  if (c.status === "running" || c.finishing || runningElsewhere.has(id)) {
+    // a turn runs meanwhile: everything goes after it
+    state.outbox[id] = { items: [first, ...(state.outbox[id]?.items ?? [])], held: null };
     save();
-    return broadcastList();
+    return kick(id);
   }
-  startTurn(c, first);
+  void startTurn(c, first);
 }
 
-/** Message while a usage window is full: held until it resets instead of failing (and costing an attempt) now.
- * Joins the conversation's wait when it has one. False: nothing is full, send it now. */
+/** Message while the conversation's provider is limited (holdFor): held until the reset instead of a turn that only
+ * gets parked. Joins the conversation's wait when it has one. False: not limited, send it now. */
 function queueMessage(id: string, text: string) {
-  const reset = limitedUntil();
-  if (!reset) return false;
+  const provider = providerOf(id);
+  const hold = holdFor(provider, usage().windows, limits.providers);
+  if (!hold) return false;
   const r = state.resume[id];
   if (r) (r.queued ??= []).push(text);
   else {
-    const at = new Date(Date.parse(reset.at) + RESUME_MARGIN_MS).toISOString();
-    const why = reset.window ? `${reset.window} usage at 100%, resets ${reset.at}` : `rate limited until ${reset.at} (gateway 429)`;
-    state.resume[id] = { at, reason: `${why}: queued until then`, attempt: 0, max: MAX_RESUME_ATTEMPTS, ...(reset.window && { window: reset.window }), queued: [text], queuedOnly: true };
+    const at = new Date(Date.parse(hold.at) + RESUME_MARGIN_MS).toISOString();
+    const why = hold.source === "usage" ? `${hold.window} usage at 100%, resets ${hold.at}` : `${provider} rate limited until ${hold.at} (ZeroClaw 429${hold.window ? `, ${hold.window}` : ""})`;
+    state.resume[id] = { at, reason: `${why}: queued until then`, attempt: 0, ...(hold.source === "usage" && { window: hold.window }), queued: [text], queuedOnly: true, provider, source: hold.source };
     noteFirst(id, text);
     armResume(id);
   }
   save();
-  console.log(`broker: ${id}: message queued until ${state.resume[id]!.at} (${state.resume[id]!.queued!.length} queued)`);
+  console.log(`broker: ${id}: message held for ${provider ?? "unknown provider"} (${hold.source}) until ${state.resume[id]!.at} (${state.resume[id]!.queued!.length} held)`);
   return true;
 }
 
@@ -1272,7 +1450,7 @@ function kick(id: string) {
   const text = out.items.shift()!;
   if (!out.items.length) delete state.outbox[id];
   if (queueMessage(id, text)) {
-    // full window: the rest waits with it (queueMessage just made the wait; TS narrowed state.resume[id] above)
+    // limited: the rest waits with it (queueMessage just made the wait; TS narrowed state.resume[id] above)
     (state.resume as Record<string, Resume>)[id]!.queued!.push(...takeOutbox(id));
     save();
     return broadcastList();
@@ -1288,6 +1466,8 @@ function kick(id: string) {
 const scheduleTimers = new Map<string, Timer>();
 
 function schedule(id: string, text: string, window: string) {
+  const provider = providerOf(id);
+  if (!anthropic(provider)) throw new Error(`runs on ${provider}: Anthropic usage resets don't apply to it`);
   const w = usage().windows.find((w) => w.key === window);
   if (!w) throw new Error(`no usage window ${window} (usage: ${usage().error ?? "not loaded yet"})`);
   if (!w.resets_at) throw new Error(`${w.label} window has no reset time (not started yet: nothing used in it)`);
@@ -1330,23 +1510,25 @@ function fireScheduled(id: string) {
 function cancelResume(id: string) {
   clearTimeout(resumeTimers.get(id));
   resumeTimers.delete(id);
-  resumeAttempts.delete(id);
   if (!state.resume[id]) return false;
   delete state.resume[id];
   save();
   return true;
 }
 
+// Older versions resumed rate-limited turns themselves: ZeroClaw does now. Their queued messages go to the outbox.
+for (const { id, queued } of dropTurnResumes(state.resume)) {
+  console.warn(`broker: ${id}: dropped an old someclaw turn resume (ZeroClaw resumes rate-limited turns itself now)${queued.length ? `, ${queued.length} queued message(s) moved to the outbox` : ""}`);
+  if (queued.length) state.outbox[id] = { items: [...queued, ...(state.outbox[id]?.items ?? [])], held: null };
+  save();
+}
 for (const id of Object.keys(state.resume)) armResume(id);
 for (const id of Object.keys(state.scheduled)) armScheduled(id);
 // Outbox left by a restart mid-chain: the turn in flight is reattached/resent first (finish() kicks), else go on now.
 setTimeout(() => Object.keys(state.outbox).forEach(kick), 5_000);
 
 // Usage for the sidebar, and what queueMessage decides on. Polled while a browser is open or messages wait.
-onUsage((u) => {
-  const m: ServerMsg = { type: "usage", usage: u };
-  for (const ws of clients) send(ws, m);
-});
+onUsage(() => broadcastUsage());
 // Scheduled sends need fresh reset times too: a window that started meanwhile, and the check at send time.
 startUsagePoller(() => clients.size > 0 || Object.keys(state.resume).length > 0 || Object.keys(state.scheduled).length > 0);
 recoverInflight();
@@ -1456,17 +1638,16 @@ async function sendText(id: string, raw: string, fail: Fail): Promise<string | u
     return channelSend(c, text, fail);
   }
   if (c.status !== "running") {
+    await Promise.all([refreshLimits(), loadDefaultModel()]); // cached, refetched only when stale
     if (queueMessage(id, text)) {
       broadcastList();
       return "queued until the rate limit resets";
     }
     const r = state.resume[id];
     if (r) {
-      // Reset passed (or short limit) before the wait fired: queued messages go first, one turn each, then this.
-      // A failed turn's resume isn't sent: the new message continues it.
+      // Reset passed before the wait fired: queued messages go first, one turn each, then this.
       (r.queued ??= []).push(text);
-      r.queuedOnly = true;
-      await resumeNow(id);
+      resumeNow(id);
       return "queued behind the rate-limited messages, sending now";
     }
     if (channel) return channelSend(c, text, fail);
@@ -1486,6 +1667,8 @@ async function sendText(id: string, raw: string, fail: Fail): Promise<string | u
     }
   }
   if (channel) return channelSend(c, text, fail);
+  // Parked on a 429: same as running, ZeroClaw delivers the steer when it resumes the turn (own turn: enqueue).
+  const parked = c.parked;
   try {
     const up = await upstream(c);
     record(c, { type: "user", content: text, steer: true, time: new Date().toISOString() });
@@ -1494,8 +1677,9 @@ async function sendText(id: string, raw: string, fail: Fail): Promise<string | u
   } catch (e) {
     return void fail(`steer: ${msg(e)}`);
   }
+  if (parked) console.log(`broker: ${id}: steer into turn ${parked.turn_id} parked on ${parked.provider}, delivered at its resume`);
   broadcastList();
-  return "steered into the running turn";
+  return parked ? `steered into the parked turn (delivered when it resumes, ${parked.resume_at})` : "steered into the running turn";
 }
 
 /** POST /api/sessions/{id}/steer: steered, or queued by ZeroClaw as the next turn. */
@@ -1603,7 +1787,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
 
     case "flush": {
       if (state.resume[m.id]) {
-        console.log(`broker: ${m.id}: send now (${ws.data.ua})`);
+        console.log(`broker: ${m.id}: send now (${ws.data.ua}, provider ${providerOf(m.id) ?? "unknown"}, ${state.resume[m.id]!.source ?? "usage"} hold)`);
         return resumeNow(m.id);
       }
       const out = state.outbox[m.id];
@@ -1618,6 +1802,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       if (!text) return;
       const ro = await notListed();
       if (ro) return fail(ro);
+      await loadDefaultModel();
       try {
         schedule(m.id, text, m.window);
       } catch (e) {
@@ -1634,8 +1819,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
         if (m.list === "outbox") delete state.outbox[m.id];
         else if (m.list === "scheduled") delete state.scheduled[m.id];
         else {
-          delete state.resume[m.id]!.queued;
-          if (state.resume[m.id]!.queuedOnly) cancelResume(m.id);
+          cancelResume(m.id); // nothing left to send at the reset
         }
       }
       if (m.list === "scheduled") armScheduled(m.id);
@@ -1665,6 +1849,21 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       }
       if (cancelResume(m.id)) return broadcastList();
       const c = convs.get(m.id);
+      const parked = c?.status === "running" ? c.parked : undefined;
+      if (parked) {
+        // parked on a 429: the abort route cancels ZeroClaw's wait; no frame may come on a socket that isn't attached
+        try {
+          await api(ws.data.token, `/api/sessions/${encodeURIComponent(m.id)}/abort`, { method: "POST" });
+        } catch (e) {
+          return fail(`abort: ${msg(e)}`);
+        }
+        console.log(`broker: ${m.id}: wait for ${parked.provider} cancelled, parked turn ${parked.turn_id} aborted (${ws.data.ua})`);
+        if (c!.parked === parked && c!.status === "running" && !c!.finishing) {
+          record(c!, { type: "aborted" });
+          void finish(c!, "idle", null, true);
+        }
+        return;
+      }
       if (c?.recovering) {
         // No socket to get the aborted frame on: end it here. The gateway abort is for a turn it still runs.
         record(c, { type: "aborted" });
@@ -1682,7 +1881,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       console.log(`broker: ${m.archived ? "archive" : "unarchive"} ${m.id} (${ws.data.ua})`);
       if (m.archived) {
         state.archived[m.id] = new Date().toISOString();
-        cancelResume(m.id); // archived = done: no auto-resume after a rate limit
+        cancelResume(m.id); // archived = done: held messages dropped
       } else delete state.archived[m.id];
       save();
       return broadcastList();
@@ -1760,7 +1959,7 @@ export const websocket: WebSocketHandler<Client> = {
     send(ws, { type: "drafts", drafts: state.drafts, fresh: state.fresh });
     refresh();
     const u = usage();
-    if (u.at || u.error) send(ws, { type: "usage", usage: u });
+    if (u.at || u.error) send(ws, { type: "usage", usage: u, limits });
     // first browser after a quiet spell: fresh numbers now, not at the next 5-min tick
     else pollUsage();
   },

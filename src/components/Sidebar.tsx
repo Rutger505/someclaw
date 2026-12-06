@@ -1,6 +1,6 @@
 import { Archive, ArchiveRestore, CalendarClock, ChevronRight, ListOrdered, CircleAlert, CircleCheck, Clock, ExternalLink, Keyboard, Loader, MessageCircle, Plus, RefreshCw, Search as SearchIcon, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useReducer, useRef, useState } from "react";
-import type { Conversation, SearchHit, Usage } from "../../shared/protocol";
+import type { Conversation, Limits, SearchHit, Usage } from "../../shared/protocol";
 import type { IssueRef } from "../../shared/todos";
 import { DASHBOARD_URL } from "../App";
 import type { Link, Search } from "../lib/broker";
@@ -21,7 +21,7 @@ export const convTitle = (c: Conversation) => c.name ?? c.preview ?? (c.channel 
 /** Status as distinct shapes, not just colors: working = spinner, rate-limited = clock (+ queued count), failed = alert,
  * new reply = solid dot, messages after this turn = numbered list, scheduled = calendar clock. `compact` (chat header):
  * no times next to the clocks. */
-export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "status" | "unread" | "resume" | "error" | "outbox" | "scheduled">; compact?: boolean }) {
+export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "status" | "unread" | "resume" | "parked" | "error" | "outbox" | "scheduled">; compact?: boolean }) {
   const queued = c.resume?.queued?.length ?? 0;
   const out = c.outbox?.items.length ?? 0;
   const next = c.scheduled[0];
@@ -46,7 +46,16 @@ export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "stat
           {c.scheduled.length > 1 && <span className="rounded-sm bg-line-strong px-0.5 text-fg">{c.scheduled.length}</span>}
         </span>
       )}
-      {c.status === "running" && (
+      {c.status === "running" && c.parked && (
+        <span
+          title={`waiting for ${c.parked.provider} reset, resumes ${when(c.parked.resume_at)} (${until(c.parked.resume_at)}), wait ${c.parked.park}/${c.parked.max_parks}`}
+          className="flex items-center gap-1 rounded bg-info/10 px-1 font-mono text-[10px] leading-4 text-info"
+        >
+          <Clock size={11} />
+          {!compact && when(c.parked.resume_at)}
+        </span>
+      )}
+      {c.status === "running" && !c.parked && (
         <span title="rocky is working">
           <Loader size={13} className="animate-spin text-warn" />
         </span>
@@ -76,6 +85,7 @@ export type SidebarHandle = { search: () => void };
 
 type Props = {
   usage: Usage | null;
+  limits: Limits | null;
   found: Search | null;
   onSearch: (q: string) => void;
   /** Opens a conversation scrolled to history[at] (a search hit). */
@@ -94,7 +104,7 @@ type Props = {
   onIssue: (ref: IssueRef) => void;
 };
 
-export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage, found, onSearch, onJump, list, listError, link, openId, onOpen, onNew, onArchive, onHelp, todos, issueOpen, onIssue }, ref) {
+export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage, limits, found, onSearch, onJump, list, listError, link, openId, onOpen, onNew, onArchive, onHelp, todos, issueOpen, onIssue }, ref) {
   const [showArchived, setShowArchived] = useState(false);
   const [q, setQ] = useState("");
   // Search box hidden until Ctrl+K or the Search button; autoFocus focuses it on open.
@@ -225,7 +235,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
         )}
       </div>
 
-      {usage && <UsagePanel usage={usage} />}
+      {usage && <UsagePanel usage={usage} limits={limits} />}
 
       <div className="flex items-center gap-1 border-t border-line p-3">
         <a
@@ -313,7 +323,7 @@ function Results({ q, found, matches, openId, onOpen, onJump }: { q: string; fou
 }
 
 /** Anthropic plan usage (polled by the broker every 5 min while a browser is open). */
-function UsagePanel({ usage }: { usage: Usage }) {
+function UsagePanel({ usage, limits }: { usage: Usage; limits: Limits | null }) {
   const [, tick] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
     const t = setInterval(tick, 60_000); // keep "in 2h 5m" current between polls
@@ -323,7 +333,7 @@ function UsagePanel({ usage }: { usage: Usage }) {
   const extra = usage.extra;
   const money = (n: number) => n.toLocaleString(undefined, { style: "currency", currency: extra?.currency || "EUR" });
   return (
-    <div className="flex flex-col gap-2 border-t border-line px-4 py-3" title={`Claude plan usage (same account as ZeroClaw), ${updated}`}>
+    <div className="flex flex-col gap-2 border-t border-line px-4 py-3" title={`Claude plan usage (same account as ZeroClaw), ${updated}. A full window only holds conversations on an anthropic.* provider`}>
       {usage.windows.map((w) => {
         const tone = w.percent >= 100 ? "bg-err" : w.percent >= 80 ? "bg-warn" : "bg-accent";
         return (
@@ -345,7 +355,18 @@ function UsagePanel({ usage }: { usage: Usage }) {
           {extra.limit !== null && ` of ${money(extra.limit)}`} this month
         </p>
       )}
+      {usage.windows.some((w) => w.percent >= 100) && <p className="text-[11px] text-faint">Full Anthropic window: only anthropic.* conversations wait</p>}
       {usage.error && <p className="font-mono text-[11px] break-words text-err">usage: {usage.error}</p>}
+      {limits?.providers
+        .filter((l) => Date.parse(l.resume_at) > Date.now())
+        .map((l) => (
+          <p key={l.provider} className="flex gap-2 text-xs" title={`ZeroClaw got a 429 from ${l.provider}${l.window ? ` (${l.window})` : ""}: only conversations on it wait`}>
+            <span className="truncate text-fg-2">{l.provider}</span>
+            <span className="font-mono text-err">429</span>
+            <span className="ml-auto shrink-0 text-faint">{when(l.resume_at)} · {until(l.resume_at)}</span>
+          </p>
+        ))}
+      {limits?.error && <p className="font-mono text-[11px] break-words text-err">rate limits: {limits.error}</p>}
     </div>
   );
 }

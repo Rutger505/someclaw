@@ -36,7 +36,7 @@ export type State = {
   previews: Record<string, string>; // first message of conversations started here
   /** Issue a conversation was started from (its first message's <issue> block); null: checked, none. */
   issues: Record<string, IssueRef | null>;
-  resume: Record<string, Resume>; // rate-limited conversations the broker resumes itself
+  resume: Record<string, Resume>; // messages held while the conversation's provider is rate limited
   outbox: Record<string, Outbox>; // messages sent one turn each after the running one
   scheduled: Record<string, Scheduled[]>; // messages sent at a usage window's reset, oldest first
   /** Session created_at at first sighting. Channel session ids are fixed per contact and come back after a delete:
