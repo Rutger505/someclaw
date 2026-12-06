@@ -30,3 +30,17 @@ export function previewText(content: string) {
   const { files, text } = splitAttachments(content);
   return [files.map((f) => `📎 ${f.name}`).join(" "), text].filter(Boolean).join(" ");
 }
+
+/** Two messages as one (Enter-steer into a message held for a rate limit): attachment markers of both up front (in
+ * order, verbatim), texts after them joined with a blank line. */
+export function joinMessages(a: string, b: string): string {
+  const lead = (s: string) => {
+    const lines = s.split("\n");
+    let i = 0;
+    while (i < lines.length && LINE.test(lines[i]!)) i++;
+    return { markers: lines.slice(0, i), text: lines.slice(i).join("\n").trim() };
+  };
+  const x = lead(a);
+  const y = lead(b);
+  return [...x.markers, ...y.markers, [x.text, y.text].filter(Boolean).join("\n\n")].filter(Boolean).join("\n");
+}

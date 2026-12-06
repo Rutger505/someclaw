@@ -49,8 +49,8 @@ export const matchAction = (e: Key): Action | null => KEYMAP.find((x) => x.match
 
 /** Composer keys, handled in the composer itself; listed here for the help overlay. */
 export const COMPOSER_KEYS = [
-  { keys: "Enter", label: "Send (steers while rocky works)" },
-  { keys: "Ctrl+Enter", label: "While rocky works: send after this turn, as its own turn" },
+  { keys: "Enter", label: "Send (steers while rocky works; at a rate limit joins the queued message)" },
+  { keys: "Ctrl+Enter", label: "While rocky works / at a rate limit: its own turn, after this turn / the reset" },
   { keys: "Shift+Enter", label: "New line" },
 ];
 

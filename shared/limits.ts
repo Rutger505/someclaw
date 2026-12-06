@@ -1,4 +1,5 @@
 import type { GatewayEvent, Parked, ProviderLimit, Resume, UsageWindow } from "./protocol";
+import { joinMessages } from "./attachments";
 
 // Per-provider rate limits (zeroclaw-patches 0020). ZeroClaw parks a turn that hits a 429 and resumes it itself; limits
 // are per provider ref "<family>.<alias>". Anthropic plan windows (Claude Code's usage endpoint) only hold
@@ -70,4 +71,14 @@ export function dropTurnResumes(resume: Record<string, Resume>): { id: string; q
     delete resume[id];
   }
   return dropped;
+}
+
+/** Enter at a rate-limit hold steers: `text` goes into the last message held for the reset (one turn with it). Index
+ * joined into, or null when nothing is held (then it's queued as its own message). Mutates `resume`. */
+export function joinHeld(resume: Resume | undefined, text: string): number | null {
+  const q = resume?.queued;
+  if (!q?.length) return null;
+  const i = q.length - 1;
+  q[i] = joinMessages(q[i]!, text);
+  return i;
 }
