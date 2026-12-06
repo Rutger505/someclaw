@@ -1,9 +1,11 @@
 // Anthropic plan usage: the usage endpoint Claude Code uses for /usage (same account as ZeroClaw's anthropic.*
 // providers), with Claude Code's OAuth token. Undocumented: failures land in usage().error. Only holds conversations
 // on an anthropic provider (shared/limits.ts); 429s of any provider come from ZeroClaw (GET /api/rate-limits).
-// The token lives ~8 h and nothing refreshes it unless Claude Code runs, so we run `claude auth status`
-// (refreshes and rewrites the credentials file) instead of reimplementing Claude Code's OAuth flow.
+// The token lives ~8 h and nothing refreshes it unless Claude Code makes an API call, so we run a one-word
+// `claude -p` on haiku (refreshes and rewrites the credentials file) instead of reimplementing Claude Code's OAuth
+// flow. `claude auth status` does NOT refresh (checked on 2.1.337).
 import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import type { Usage, UsageWindow } from "../shared/protocol";
 
 const CREDENTIALS = process.env.CLAUDE_CREDENTIALS ?? `${process.env.HOME}/.claude/.credentials.json`;
@@ -31,14 +33,19 @@ function refresh(): Promise<void> {
   refreshing ??= (async () => {
     let p;
     try {
-      p = Bun.spawn([CLAUDE_BIN, "auth", "status"], { stdout: "pipe", stderr: "pipe" });
+      // Neutral cwd, no tools/MCP/session file: only the API call (and so the refresh) matters.
+      p = Bun.spawn(
+        [CLAUDE_BIN, "-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "reply ok"],
+        { cwd: tmpdir(), stdout: "pipe", stderr: "pipe" },
+      );
     } catch (e) {
-      throw new Error(`claude auth status: ${e instanceof Error ? e.message : e}`);
+      throw new Error(`claude -p: ${e instanceof Error ? e.message : e}`);
     }
+    console.log("usage: Claude Code token (nearly) expired, refreshing via claude -p");
     const timer = setTimeout(() => p.kill(), 30_000);
     const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
     clearTimeout(timer);
-    if (code !== 0) throw new Error(`claude auth status exited ${code}: ${(err || out).trim().slice(0, 200)}`);
+    if (code !== 0) throw new Error(`claude -p exited ${code}: ${(err || out).trim().slice(0, 200)}`);
   })().finally(() => (refreshing = null));
   return refreshing;
 }
@@ -61,7 +68,7 @@ async function fetchRaw(): Promise<Raw> {
   if (expiresAt - Date.now() < REFRESH_BEFORE_MS) {
     await refresh();
     ({ token, expiresAt } = readToken());
-    if (expiresAt - Date.now() < REFRESH_BEFORE_MS) throw new Error("Claude Code token still expired after refresh: run `claude` on the VM to log in");
+    if (expiresAt - Date.now() < REFRESH_BEFORE_MS) throw new Error("Claude Code token still expired after `claude -p` refresh: refresh token dead? run `claude` on the VM to log in");
   }
   let res = await fetchUsage(token);
   if (res.status === 401) {
