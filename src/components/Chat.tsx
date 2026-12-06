@@ -2,7 +2,8 @@ import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, Ci
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { previewText, splitAttachments, withAttachments, type Attachment } from "../../shared/attachments";
 import { channelCommand, webCommand } from "../../shared/commands";
-import type { ClientMsg, Conversation, Outbox, Resume, Scheduled, TitleRun, TurnModel, Usage } from "../../shared/protocol";
+import type { ClientMsg, Conversation, Limits, Outbox, Parked, Resume, Scheduled, TitleRun, TurnModel, Usage } from "../../shared/protocol";
+import { anthropic, holdFor } from "../../shared/limits";
 import { stamp, until, when } from "../lib/time";
 import type { Snapshot } from "../lib/broker";
 import { uploadFile } from "../lib/gateway";
@@ -36,6 +37,8 @@ type Props = {
   /** `/new` or `/clear` in a gateway conversation: open a new one. */
   onNew: () => void;
   usage: Usage | null;
+  /** ZeroClaw's per-provider 429 limits (null: not loaded / older server). */
+  limits: Limits | null;
   /** Search hit: scroll to history[at] once loaded. */
   jump: { at: number; n: number } | null;
   /** Files were dropped anywhere on the page (into this composer). */
@@ -57,7 +60,7 @@ type Pending = { key: string; name: string; image: boolean; local?: File; file?:
 const synced = (file: Attachment): Pending => ({ key: file.path, name: file.name, image: file.image, file });
 const uploaded = (fs: Pending[]) => fs.flatMap((f) => (f.file ? [f.file] : []));
 
-export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, send, deliver, onDraft: onDraftEmpty, onToggleSidebar, onSent, onNew, usage, jump, onDropped, issue, onIssueRemove, issueView, onIssueView }, ref) {
+export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, send, deliver, onDraft: onDraftEmpty, onToggleSidebar, onSent, onNew, usage, limits, jump, onDropped, issue, onIssueRemove, issueView, onIssueView }, ref) {
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<Pending[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -70,6 +73,8 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const stick = useRef(true); // follow new output only while scrolled to the bottom
   const items = useMemo(() => (snap?.id === id ? buildItems(snap) : []), [snap, id]);
   const running = conv?.status === "running";
+  /** Running turn ZeroClaw parked on a 429: resumes itself; Enter still steers (delivered at the resume). */
+  const parked = running ? (conv?.parked ?? null) : null;
   /** rocky waits on an ask_user answer: the composer answers it. */
   const asking = running && items.some((x) => x.kind === "ask" && x.open);
   const historyLen = snap?.id === id ? snap.history.length : 0;
@@ -199,11 +204,11 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
     input.current?.focus();
   };
 
-  // A usage window is full: the broker holds new messages until it resets (also when this conversation waits already).
-  // Not memoized: a reset passing (before the next usage poll) has to count on the next render.
-  let full: { label: string; at: string } | null = null;
-  for (const w of usage?.windows ?? [])
-    if (w.percent >= 100 && w.resets_at && Date.parse(w.resets_at) > Date.now() && (!full || w.resets_at > full.at)) full = { label: w.label, at: w.resets_at };
+  // This conversation's provider is limited (Anthropic window for anthropic.*, ZeroClaw 429 per provider): the broker
+  // holds new messages until the reset. Not memoized: a reset passing (before the next poll) counts on the next render.
+  const provider = useProvider(channel ? null : snap?.id === id ? snap.model : null);
+  const hold = holdFor(provider, usage?.windows ?? [], limits?.providers ?? []);
+  const full = hold && { label: hold.source === "usage" ? (hold.label ?? hold.window ?? "usage") : `${hold.provider} rate`, at: hold.at };
   // slash commands: ZeroClaw (channel threads) or someclaw (gateway ones) handles them, no LLM call, never queued
   const plain = !files.length && !issue;
   const command = plain && (channel ? channelCommand(channel, draft) : !!webCommand(draft));
@@ -217,8 +222,9 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
     send({ type: "abort", id });
   }
   const [scheduling, setScheduling] = useState(false);
-  /** Usage windows a message can be scheduled for: the next session (5 h) and weekly reset. */
+  /** Usage windows a message can be scheduled for: the next session (5 h) and weekly reset. Anthropic conversations only. */
   const resets = (usage?.windows ?? []).filter((w) => w.key === "five_hour" || w.key === "seven_day");
+  const schedulable = anthropic(provider);
 
   /** Idle: starts a turn (or queues it while a usage window is full). While rocky works: steers it, or with `after`
    * goes out after this turn as its own turn. window: at that usage window's next reset. */
@@ -377,6 +383,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 }}
               />
             )}
+            {parked && <ParkedCard parked={parked} onCancel={stop} />}
             {conv?.resume && !running && (
               <Waiting
                 resume={conv.resume}
@@ -394,7 +401,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 }}
               />
             )}
-            {running && !asking && items.at(-1)?.kind !== "agent" && <Thinking />}
+            {running && !parked && !asking && items.at(-1)?.kind !== "agent" && <Thinking />}
           </div>
         </div>
         {issueView && conv?.issue && <IssuePanel issue={conv.issue} column={COLUMN} />}
@@ -441,11 +448,13 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             <div className="flex items-center gap-2 px-3 pb-2.5">
               {/* Phones: short status only; the keyboard hints squeezed into a narrow multi-line column next to the buttons. */}
               <span className={`min-w-0 truncate text-xs sm:hidden ${cold ? "text-warn" : "text-faint"}`} title={cold ? cold.title : undefined}>
-                {running ? "rocky is working" : queues ? `${full!.label} limit full · queues until ${when(full!.at)}` : cold ? cold.text : ""}
+                {parked ? `parked · resumes ${when(parked.resume_at)}` : running ? "rocky is working" : queues ? `${full!.label} limit full · queues until ${when(full!.at)}` : cold ? cold.text : ""}
               </span>
               <span className={`hidden text-xs sm:inline ${cold ? "text-warn" : "text-faint"}`} title={cold ? cold.title : undefined}>
                 {cold
                   ? cold.text
+                  : parked
+                  ? `parked on ${parked.provider} · Enter steers (delivered at the resume) · Ctrl+Enter after this turn · Esc cancels`
                   : running
                   ? "rocky is working · Enter steers · Ctrl+Enter after this turn · Esc stops"
                   : queues
@@ -492,6 +501,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 >
                   <Paperclip size={16} />
                 </button>
+                {schedulable && (
                   <div className="relative">
                     <button
                       type="button"
@@ -504,6 +514,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                     </button>
                     {scheduling && canSend && <ScheduleMenu resets={resets} usageError={usage?.error ?? null} onPick={(window) => submit({ window })} onClose={() => setScheduling(false)} />}
                   </div>
+                )}
                 {running && (
                   <button
                     type="button"
@@ -911,16 +922,17 @@ function Banner({ label, text }: { label?: string; text: string }) {
   );
 }
 
-/** Rate-limited: the broker resumes the turn (and/or sends the queued messages) itself at resume.at. */
+/** Messages held for a rate limit of this conversation's provider: the broker sends them itself at resume.at. */
 function Waiting({ resume, usage, onCancel, onNow, onEdit }: { resume: Resume; usage: Usage | null; onCancel: () => void; onNow: () => void; onEdit: (index: number) => void }) {
   const queued = resume.queued ?? [];
   // Full plan window: sending now only works on extra usage, so the button only shows when that's on and says so.
   // No window full (short limit, reset unknown): a plain retry.
-  const window = resume.window ?? /^(\w+) usage at 100%/.exec(resume.reason)?.[1];
+  // 429 hold (any provider): no plan window to spend extra usage on, a plain retry
+  const window = resume.source === "429" ? undefined : (resume.window ?? /^(\w+) usage at 100%/.exec(resume.reason)?.[1]);
   const extra = usage?.extra;
   const money = (n: number) => n.toLocaleString(undefined, { style: "currency", currency: extra?.currency || "EUR" });
   const now = !window
-    ? { label: "Retry now", title: "Retry now instead of waiting (fails again if the limit is still hit)" }
+    ? { label: "Send now", title: "Send now instead of waiting (ZeroClaw parks the turn if the limit still holds)" }
     : extra?.available
       ? {
           label: `Send now · extra usage`,
@@ -929,7 +941,7 @@ function Waiting({ resume, usage, onCancel, onNow, onEdit }: { resume: Resume; u
       : null;
   const verb = resume.queuedOnly
     ? queued.length === 1 ? "Sends it" : `Sends these ${queued.length}, one turn each, from`
-    : queued.length ? "Resumes, then sends these one turn each, from" : "Resumes automatically";
+    : queued.length ? "Sends these one turn each, from" : "Sends";
   return (
     <div className="flex flex-col gap-2">
       {queued.map((q, i) => (
@@ -943,7 +955,6 @@ function Waiting({ resume, usage, onCancel, onNow, onEdit }: { resume: Resume; u
             <span className="font-normal text-muted">
               {" "}
               · {until(resume.at)}
-              {!resume.queuedOnly && ` · attempt ${resume.attempt}${resume.max ? `/${resume.max}` : ""}`}
             </span>
           </p>
           <p className="font-mono text-xs break-words text-fg-2">{resume.reason}</p>
@@ -959,7 +970,7 @@ function Waiting({ resume, usage, onCancel, onNow, onEdit }: { resume: Resume; u
         )}
         <button
           onClick={onCancel}
-          title={queued.length ? "Cancel: queued messages go back into the composer" : "Cancel auto-resume (Alt+S)"}
+          title="Cancel: queued messages go back into the composer"
           className="-mr-1 grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg"
         >
           <X size={14} />
@@ -967,6 +978,48 @@ function Waiting({ resume, usage, onCancel, onNow, onEdit }: { resume: Resume; u
       </div>
     </div>
   );
+}
+
+/** Running turn parked by ZeroClaw on a provider 429: it resumes the turn itself at resume_at. Cancel = abort. */
+function ParkedCard({ parked, onCancel }: { parked: Parked; onCancel: () => void }) {
+  return (
+    <div className="flex items-center gap-2.5 rounded-xl border border-info/25 bg-info/[0.06] px-3.5 py-2.5 text-sm">
+      <Clock size={16} className="shrink-0 text-info" />
+      <div className="min-w-0 flex-1">
+        <p className="font-medium text-fg">
+          Waiting for {parked.provider} reset, resumes {when(parked.resume_at)}
+          <span className="font-normal text-muted">
+            {" "}
+            · {until(parked.resume_at)} · wait {parked.park}/{parked.max_parks}
+          </span>
+        </p>
+        <p className="font-mono text-xs break-words text-fg-2">
+          ZeroClaw parked the turn on a 429{parked.window ? ` (${parked.window})` : ""}
+          {parked.reset_at ? `, reset ${parked.reset_at}` : ""}; it resumes it itself
+        </p>
+      </div>
+      <button
+        onClick={onCancel}
+        title="Cancel the wait: aborts the turn (Alt+S)"
+        className="-mr-1 grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg"
+      >
+        <X size={14} />
+      </button>
+    </div>
+  );
+}
+
+/** Provider ref the next turn runs on: the picked one, else rocky's default (null until loaded = unknown). */
+function useProvider(picked: string | null): string | null {
+  const [def, setDef] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    loadOptions()
+      .then((o) => live && setDef(o.defaultRef))
+      .catch((e) => console.warn(`someclaw: default provider: ${e instanceof Error ? e.message : e}`));
+    return () => void (live = false);
+  }, []);
+  return picked ?? def;
 }
 
 /** Menu above the schedule button: send at the next session (5 h) or weekly reset. */

@@ -4,14 +4,16 @@ import type { GatewayEvent } from "./protocol";
 
 /** What an `attached` frame means for the turn the broker follows.
  * - ended: no turn running (finished in between, or not resumable)
+ * - parked: turn parked on a provider 429 (zeroclaw-patches 0020): the socket stays attached, `attached` with running
+ *   follows once ZeroClaw resumes it
  * - pending: killed turn waiting to resume; its frames (no replay count) follow once it starts
  * - resumed: resumed turn, first sight of this attempt: keep the killed run's steps, replay = the resumed run's
  * - again: resumed turn of an attempt already followed: drop what came after its mark, the replay has it all
  * - fresh: turn that never died: the replay has every step */
-export type AttachKind = "ended" | "pending" | "resumed" | "again" | "fresh";
+export type AttachKind = "ended" | "parked" | "pending" | "resumed" | "again" | "fresh";
 
 export function attachKind(head: GatewayEvent, markedAttempt: number | undefined): AttachKind {
-  if (!head.running) return "ended";
+  if (!head.running) return head.pending && head.rate_limit_wait ? "parked" : "ended";
   if (head.pending) return "pending";
   if (!head.resumed) return "fresh";
   return markedAttempt === Number(head.attempt) ? "again" : "resumed";

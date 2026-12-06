@@ -12,7 +12,8 @@ import type { IssueRef } from "./todos";
  * its own turn starts. */
 export type GatewayEvent = { type: string; [k: string]: unknown };
 
-/** waiting = rate-limited, the broker resumes the turn (or sends the queued messages) itself at `resume.at`. */
+/** waiting = messages held for a rate limit (`resume`), sent at `resume.at`. A turn ZeroClaw parked on a 429 stays
+ * "running" (with `parked`): ZeroClaw resumes it itself. */
 export type ConvStatus = "idle" | "running" | "error" | "waiting";
 
 export type Resume = {
@@ -26,9 +27,31 @@ export type Resume = {
   queued?: string[];
   /** Usage window that is full (absent: short limit / reset unknown, or a wait saved by an older version). */
   window?: string;
-  /** No failed turn to continue: only queued messages (sent while a usage window was full). */
+  /** Always set now (older versions also resumed failed turns themselves; those entries are dropped on load). */
   queuedOnly?: true;
+  /** Provider the conversation runs on and what holds it: usage = Anthropic plan window, 429 = ZeroClaw's per-provider
+   * limit (absent in waits saved by older versions: usage). */
+  provider?: string | null;
+  source?: "usage" | "429";
 };
+
+/** Turn ZeroClaw parked on a provider 429 (`rate_limit_wait`, zeroclaw-patches 0020): it resumes it itself at resume_at,
+ * gives up (RATE_LIMITED error) after max_parks. */
+export type Parked = {
+  turn_id: string;
+  /** Provider ref "<family>.<alias>" that hit the limit. */
+  provider: string;
+  window?: string;
+  reset_at?: string;
+  resume_at: string;
+  retry_after_secs?: number;
+  park: number;
+  max_parks: number;
+};
+
+/** A provider ZeroClaw saw a 429 from (GET /api/rate-limits), limited until resume_at. */
+export type ProviderLimit = { provider: string; resume_at: string; window?: string };
+export type Limits = { providers: ProviderLimit[]; error: string | null };
 
 /** Message the broker sends itself at `at` (reset of usage window `window` + margin), via the outbox. */
 export type Scheduled = { text: string; at: string; window: string; label: string };
@@ -85,6 +108,8 @@ export type Conversation = {
   titleRuns: TitleRun[];
   /** Set while status is "waiting". */
   resume: Resume | null;
+  /** Running turn parked by ZeroClaw on a 429 (status stays "running"). Absent in cached lists of older versions. */
+  parked?: Parked | null;
   outbox: Outbox | null;
   scheduled: Scheduled[];
 };
@@ -147,8 +172,8 @@ export type ClientMsg =
   | ({ type: "enqueue"; id: string; text: string } & Delivered)
   /** Answer the running turn's ask_user question (gateway ask_user frame, zeroclaw-patches 0003). */
   | { type: "answer"; id: string; request_id: string; answer: string }
-  /** Waiting (rate-limited): resume / send the queued messages now instead of at the reset. Outbox held after a
-   * failed turn: send its next message. */
+  /** Waiting (rate-limited): send the queued messages now instead of at the reset. Outbox held after a failed turn:
+   * send its next message. */
   | { type: "flush"; id: string }
   /** Send `text` at the next reset of usage window `window` (five_hour, seven_day), even with usage left. */
   | ({ type: "schedule"; id: string; text: string; window: string } & Delivered)
@@ -156,7 +181,7 @@ export type ClientMsg =
   | { type: "unqueue"; id: string; list: "queued" | "outbox" | "scheduled"; index: number }
   /** Full-text search in user messages and rocky's replies (not tool calls). seq: echoed back, newest wins. */
   | { type: "search"; q: string; seq: number }
-  /** Running: stops the turn, drops the outbox. Waiting: cancels the auto-resume and drops queued messages. */
+  /** Running (also parked on a 429): stops the turn, drops the outbox. Waiting: drops the queued messages. */
   | { type: "abort"; id: string }
   | { type: "archive"; id: string; archived: boolean }
   | { type: "rename"; id: string; name: string }
@@ -176,7 +201,8 @@ export type ServerMsg =
       /** Chosen model provider ref; null = rocky's default (agents.rocky.model_provider). */
       model: string | null }
   | { type: "event"; id: string; event: GatewayEvent }
-  | { type: "usage"; usage: Usage }
+  /** Anthropic plan usage + ZeroClaw's per-provider 429 limits. */
+  | { type: "usage"; usage: Usage; limits: Limits }
   /** On connect: all drafts + `fresh`, the id of the new-conversation slot (same on every device, a URL without #id). */
   | { type: "drafts"; drafts: Record<string, Draft>; fresh: string }
   /** Another browser changed a draft (null = cleared). */
@@ -196,8 +222,8 @@ export type ServerMsg =
 /** The runtime prefixes user messages with the date (gateway: [CURRENT DATE & TIME: ...], channels: [2026-...]); noise in a chat UI. */
 export const stripDatePrefix = (s: string) => s.replace(/^\[(CURRENT DATE & TIME: [^\]]*|\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [^\]]*)\]\s*/, "");
 
-/** Sent by the broker to resume a rate-limited turn (the failed message is already in the history). Messages queued
- * meanwhile follow as their own turns (older versions appended them after a blank line). */
+/** Older brokers sent this to resume a rate-limited turn (ZeroClaw resumes them itself now): only parsed, so old
+ * histories render it as a resume marker. */
 export const RESUME_TEXT = "[someclaw] Rate limit reset: continue where you left off.";
 
 export function parseResume(content: string): { resume: boolean; text: string } {

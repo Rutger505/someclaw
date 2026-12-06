@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ClientMsg, Delivered, Conversation, GatewayEvent, ServerMsg, ToolLog, HistoryMessage, TurnModel, Usage, SearchResult } from "../../shared/protocol";
+import type { ClientMsg, Delivered, Conversation, GatewayEvent, ServerMsg, ToolLog, HistoryMessage, TurnModel, Usage, Limits, SearchResult } from "../../shared/protocol";
 import { getToken } from "./gateway";
 import { cacheGet, cachePut } from "./cache";
 import { onAway } from "./away";
@@ -22,6 +22,7 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [link, setLink] = useState<Link>("connecting");
   const [usage, setUsage] = useState<Usage | null>(null);
+  const [limits, setLimits] = useState<Limits | null>(null);
   const [found, setFound] = useState<Search | null>(null);
   const seq = useRef(0);
   const [errors, setErrors] = useState<{ at: number; message: string; link?: true }[]>([]);
@@ -135,6 +136,7 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
             break;
           case "usage":
             setUsage(m.usage);
+            setLimits(m.limits ?? null); // older server: no limits
             break;
           case "search":
             if (m.seq === seq.current) setFound({ q: m.q, results: m.results, error: m.error, loading: false });
@@ -254,5 +256,5 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
   useEffect(() => onAway({ leave: flush, back: () => {} }), []);
 
   const dismissError = (at: number) => setErrors((x) => x.filter((e) => e.at !== at));
-  return { list, listError, snap, link, errors, dismissError, send, deliver, usage, found, search, fresh };
+  return { list, listError, snap, link, errors, dismissError, send, deliver, usage, limits, found, search, fresh };
 }
