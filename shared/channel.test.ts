@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { applySteer, carriedSteers, inRecentHistory, keptChannels, missingAfterReplay, OPEN_REFUSALS, reconnectDelay, refusalText, SEND_REFUSALS, shown } from "./channel";
+import { applySteer, carriedSteers, holdForSession, inRecentHistory, keptChannels, missingAfterReplay, OPEN_REFUSALS, outboxReady, reconnectDelay, refusalText, releaseWait, SEND_REFUSALS, sessionUnknown, shown } from "./channel";
 
 test("reconnect backoff doubles up to the cap, refused waits long", () => {
   expect([0, 1, 2, 3].map((a) => reconnectDelay(a, false))).toEqual([500, 1000, 2000, 4000]);
@@ -92,4 +92,27 @@ test("queued steer in recent history = its turn started", () => {
 test("replay truncation: steers it didn't bring back return", () => {
   const cut = [{ type: "user", message_id: "zcweb-1" }, { type: "user", message_id: "wa-1" }];
   expect(missingAfterReplay([{ type: "user", message_id: "wa-1" }], cut)).toEqual([{ type: "user", message_id: "zcweb-1" }]);
+});
+
+test("unknown channel session: message waits in the outbox, not held as failed; released at the next socket open", () => {
+  const err = refusalText({ code: "CHANNEL_SESSION_UNKNOWN", message: "no channel conversation with this key" }) + " (socket closed 1008 channel session refused)";
+  expect(sessionUnknown(err)).toBe(true);
+  expect(sessionUnknown("CHANNEL_SESSION_FORBIDDEN: nope")).toBe(false);
+  expect(sessionUnknown("gateway socket closed 1006")).toBe(false);
+
+  const out = holdForSession({ items: ["second"], held: null }, "first", err);
+  expect(out).toEqual({ items: ["first", "second"], held: null, wait: err });
+  expect(outboxReady(out)).toBe(false);
+  expect(holdForSession(undefined, "only", err).items).toEqual(["only"]);
+
+  expect(releaseWait(out)).toBe(true);
+  expect(out.wait).toBeNull();
+  expect(outboxReady(out)).toBe(true);
+  expect(releaseWait(out)).toBe(false); // nothing waiting anymore
+
+  // a failed turn's pause survives the release: still the user's call
+  const paused = { items: ["x"], held: "turn failed", wait: err };
+  expect(releaseWait(paused)).toBe(false);
+  expect(outboxReady(paused)).toBe(false);
+  expect(outboxReady({ items: [], held: null })).toBe(false);
 });

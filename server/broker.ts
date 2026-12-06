@@ -13,7 +13,7 @@ import { keepSubagentEvent } from "../shared/subagent";
 import { doneUsage, errorText, grownIdle, rateLimited } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
 import { channelCommand } from "../shared/commands";
-import { applySteer, carriedSteers, inRecentHistory, keptChannels, missingAfterReplay, OPEN_REFUSALS, reconnectDelay, refusalText, SEND_REFUSALS, shown } from "../shared/channel";
+import { applySteer, carriedSteers, holdForSession, inRecentHistory, keptChannels, missingAfterReplay, OPEN_REFUSALS, outboxReady, reconnectDelay, refusalText, releaseWait, SEND_REFUSALS, sessionUnknown, shown } from "../shared/channel";
 import {
   parseCron,
   parseCronJob,
@@ -275,6 +275,12 @@ function forgetIfRecreated(s: GatewaySession) {
     titleFailedAt.delete(id);
     const c = convs.get(id);
     if (c) c.titleError = null;
+    if (c?.reconnectTimer && state.outbox[id]?.wait) {
+      // waiting for this session: watchChannels() reopens the socket now instead of at the slow refusal retry
+      console.debug(`broker: ${id}: recreated while its outbox waits for it, reopening the channel socket now`);
+      clearTimeout(c.reconnectTimer);
+      c.reconnectTimer = undefined;
+    }
   }
   state.created[id] = s.created_at;
   save();
@@ -425,7 +431,8 @@ function upstream(c: Conv): Promise<WebSocket> {
       resolve(up);
     };
     up.onclose = (e) => {
-      reject(new Error(`gateway socket closed ${e.code} ${e.reason || "(no reason: bad token, unknown agent or wss.max_sessions_per_client)"}`));
+      const closed = `gateway socket closed ${e.code} ${e.reason || "(no reason: bad token, unknown agent or wss.max_sessions_per_client)"}`;
+      reject(new Error(c.up === up && c.openError ? `${c.openError} (${closed})` : closed));
       if (c.up !== up) return;
       c.up = c.upReady = undefined;
       if (c.channel) return channelClosed(c, `${e.code} ${e.reason}`.trim(), opened);
@@ -689,6 +696,7 @@ function begin(c: Conv, text: string | null, extra: { next_turn?: true } = {}) {
 async function startTurn(c: Conv, text: string) {
   if (channelOf(c.id)) {
     const fail = (error: string) => {
+      if (sessionUnknown(error)) return void waitForSession(c, text, error);
       const out = (state.outbox[c.id] ??= { items: [], held: null });
       out.items.unshift(text);
       out.held = error;
@@ -708,6 +716,28 @@ async function startTurn(c: Conv, text: string) {
     record(c, { type: "error", message: msg(e) });
     finish(c, "error", msg(e));
   }
+}
+
+/** Message refused with CHANNEL_SESSION_UNKNOWN (session row deleted, e.g. /new on WhatsApp): no failed turn. Back to
+ * the front of the outbox, waiting; the next channel socket open (session_start) releases it (releaseSession). */
+function waitForSession(c: Conv, text: string, error: string): string {
+  state.outbox[c.id] = holdForSession(state.outbox[c.id], text, error);
+  if (c.error === c.openError) c.error = null;
+  save();
+  console.log(`broker: ${c.id}: message held, ${c.channel ?? "channel"} conversation unknown to ZeroClaw (${error}); ${state.outbox[c.id]!.items.length} in outbox, sent once the session exists again`);
+  broadcastList();
+  return `waiting: ${c.channel ?? "channel"} conversation unknown to ZeroClaw until a new message arrives there`;
+}
+
+/** Channel socket open = session known again: a waiting outbox goes out (one turn per message, via kick). */
+function releaseSession(c: Conv) {
+  const out = state.outbox[c.id];
+  if (!out?.wait) return;
+  const n = out.items.length;
+  const ready = releaseWait(out);
+  save();
+  console.log(`broker: ${c.id}: ${c.channel ?? "channel"} session exists again, released ${n} waiting message(s)${ready ? "" : " (outbox still paused)"}`);
+  kick(c.id);
 }
 
 /** Next steer ZeroClaw queued as its own turn (steerQueued): followed like any turn, nothing sent. Owner socket: its
@@ -744,6 +774,8 @@ const channelOf = (id: string) => convs.get(id)?.channel ?? session(id)?.channel
 function watchChannels() {
   if (!state.token) return;
   const keep = new Set(keptChannels(sessions, new Set([...clients].map((ws) => ws.data.sub).filter((s): s is string => !!s)), Date.now()));
+  // outbox waiting for its session: listed again (recreated by an inbound message) = open the socket, session_start releases
+  for (const [id, out] of Object.entries(state.outbox)) if (out?.wait && session(id)?.channel_id) keep.add(id);
   for (const c of convs.values()) {
     if (!c.channel || keep.has(c.id) || !c.keep) continue;
     console.log(`broker: ${c.id}: channel thread no longer kept open`);
@@ -773,6 +805,7 @@ function onChannelEvent(c: Conv, m: GatewayEvent) {
       }
       c.openError = null;
       c.backoff = 0;
+      releaseSession(c);
       // reopened mid-turn: the gateway replays a running turn by itself; none = it ended meanwhile
       if (c.status === "running" && !c.finishing) armStartCheck(c, true);
       return;
@@ -946,7 +979,8 @@ function channelClosed(c: Conv, reason: string, opened: boolean) {
   const following = c.status === "running" && !c.finishing;
   if (refused) {
     console.warn(`broker: ${c.id}: channel socket closed after refusal: ${error}`);
-    c.error = refused;
+    // unknown session: no error banner, a waiting outbox says so (waitForSession)
+    if (!sessionUnknown(refused) || following) c.error = refused;
     if (following) {
       record(c, { type: "error", message: error });
       void finish(c, "error", error);
@@ -1436,7 +1470,7 @@ function kick(id: string) {
   clearTimeout(kickTimers.get(id));
   kickTimers.delete(id);
   const out = state.outbox[id];
-  if (!out?.items.length || out.held) return broadcastList();
+  if (!outboxReady(out)) return broadcastList();
   const c = conv(id);
   if (c.status === "running" || c.finishing) return; // finish() kicks
   // Turn from another channel (WhatsApp, ...): no finish() here, look again later.
@@ -1447,8 +1481,8 @@ function kick(id: string) {
     save();
     return broadcastList();
   }
-  const text = out.items.shift()!;
-  if (!out.items.length) delete state.outbox[id];
+  const text = out!.items.shift()!;
+  if (!out!.items.length) delete state.outbox[id];
   if (queueMessage(id, text)) {
     // limited: the rest waits with it (queueMessage just made the wait; TS narrowed state.resume[id] above)
     (state.resume as Record<string, Resume>)[id]!.queued!.push(...takeOutbox(id));
@@ -1650,7 +1684,20 @@ async function sendText(id: string, raw: string, fail: Fail): Promise<string | u
       resumeNow(id);
       return "queued behind the rate-limited messages, sending now";
     }
-    if (channel) return channelSend(c, text, fail);
+    if (channel) {
+      const out = state.outbox[id];
+      if (out?.wait) {
+        // one turn per message, in order: behind the ones waiting for the session
+        out.items.push(text);
+        save();
+        console.log(`broker: ${id}: message queued behind ${out.items.length - 1} waiting for the ${channel} session`);
+        broadcastList();
+        return `queued: ${channel} conversation unknown to ZeroClaw until a new message arrives there`;
+      }
+      let waiting: string | undefined;
+      const r = await channelSend(c, text, (e) => (sessionUnknown(e) ? (waiting = waitForSession(c, text, e)) : fail(e)));
+      return r ?? waiting;
+    }
     await startTurn(c, text);
     return "started a turn";
   }
@@ -1792,7 +1839,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       }
       const out = state.outbox[m.id];
       if (!out?.items.length) return fail("send now: nothing waiting");
-      out.held = null;
+      out.held = out.wait = null;
       save();
       return kick(m.id);
     }

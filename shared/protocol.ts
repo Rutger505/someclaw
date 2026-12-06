@@ -57,8 +57,10 @@ export type Limits = { providers: ProviderLimit[]; error: string | null };
 export type Scheduled = { text: string; at: string; window: string; label: string };
 
 /** Messages that go out one turn each, after the running turn (a turn's tool calls stay in its context until it ends:
- * several tasks in one message cost far more than one by one). held: a turn of the chain failed, waiting for the user. */
-export type Outbox = { items: string[]; held: string | null };
+ * several tasks in one message cost far more than one by one). held: a turn of the chain failed, waiting for the user.
+ * wait: channel session unknown to ZeroClaw (CHANNEL_SESSION_UNKNOWN, e.g. after /new): no failure, sent once the
+ * channel socket opens again (next inbound channel message recreates the session). */
+export type Outbox = { items: string[]; held: string | null; wait?: string | null };
 
 /** Anthropic plan usage (Claude Code's /usage endpoint, same account as ZeroClaw). */
 export type UsageWindow = { key: string; label: string; percent: number; resets_at: string | null };

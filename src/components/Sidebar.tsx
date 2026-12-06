@@ -29,7 +29,7 @@ export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "stat
     <span className="flex shrink-0 items-center gap-1.5">
       {out > 0 && (
         <span
-          title={c.outbox!.held ? `${out} message(s) paused, last turn failed: ${c.outbox!.held}` : `${out} more message(s), one turn each after this one`}
+          title={c.outbox!.held ? `${out} message(s) paused, last turn failed: ${c.outbox!.held}` : c.outbox!.wait ? `${out} message(s) waiting for the channel session: ${c.outbox!.wait}` : `${out} more message(s), one turn each after this one`}
           className={`flex items-center gap-0.5 rounded px-1 font-mono text-[10px] leading-4 ${c.outbox!.held ? "bg-err/10 text-err" : "bg-elevated text-fg-2"}`}
         >
           <ListOrdered size={11} />
