@@ -213,6 +213,8 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const plain = !files.length && !issue;
   const command = plain && (channel ? channelCommand(channel, draft) : !!webCommand(draft));
   const queues = !running && !!full && !command;
+  /** Held for the reset already: Enter steers, i.e. joins the last held message (one turn); Ctrl+Enter its own turn. */
+  const joins = queues && !!conv?.resume?.queued?.length;
   const cache = useCacheWarning(items, snap?.id === id ? snap : null, channel);
   const cold = !running && !queues && !command && cache;
   /** Puts held-back text back in the composer (cancel / edit), before what's typed there. */
@@ -226,8 +228,8 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const resets = (usage?.windows ?? []).filter((w) => w.key === "five_hour" || w.key === "seven_day");
   const schedulable = anthropic(provider);
 
-  /** Idle: starts a turn (or queues it while a usage window is full). While rocky works: steers it, or with `after`
-   * goes out after this turn as its own turn. window: at that usage window's next reset. */
+  /** Idle: starts a turn (or queues it while a usage window is full, joined into the last held message). While rocky
+   * works: steers it. `after`: its own turn, after this turn / after the reset. window: at that usage window's next reset. */
   const submit = (opt: { window?: string; after?: boolean } = {}) => {
     if (!canSend) return;
     if (plain && !channel && webCommand(draft)) {
@@ -246,7 +248,8 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
     onSent();
     if (opt.window) return void deliver({ type: "schedule", id, text, window: opt.window }).catch(() => giveBack(kept));
     stick.current = true;
-    deliver({ type: opt.after && running ? "enqueue" : "send", id, text }).catch(() => giveBack(kept));
+    // enqueue when idle = send, except at a rate-limit hold: its own held message instead of joining the last one
+    deliver({ type: opt.after ? "enqueue" : "send", id, text }).catch(() => giveBack(kept));
   };
   /** Not sent (socket down or silent): back into its composer, before whatever was typed since. */
   const idRef = useRef(id);
@@ -443,13 +446,13 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                   submit({ after: e.ctrlKey || e.metaKey });
                 }
               }}
-              placeholder={asking ? "Answer rocky…" : running ? "Steer rocky…" : queues ? "Queue a message for rocky…" : channel ? `Message rocky in the ${channel} thread…` : "Message rocky…"}
+              placeholder={asking ? "Answer rocky…" : running ? "Steer rocky…" : joins ? "Add to the queued message…" : queues ? "Queue a message for rocky…" : channel ? `Message rocky in the ${channel} thread…` : "Message rocky…"}
               className="max-h-[10.4rem] min-h-12 overflow-y-auto px-4 pt-3.5 pb-1 sm:max-h-64"
             />
             <div className="flex items-center gap-2 px-3 pb-2.5">
               {/* Phones: short status only; the keyboard hints squeezed into a narrow multi-line column next to the buttons. */}
               <span className={`min-w-0 truncate text-xs sm:hidden ${cold ? "text-warn" : "text-faint"}`} title={cold ? cold.title : undefined}>
-                {parked ? `parked · resumes ${when(parked.resume_at)}` : running ? "rocky is working" : queues ? `${full!.label} limit full · queues until ${when(full!.at)}` : cold ? cold.text : ""}
+                {parked ? `parked · resumes ${when(parked.resume_at)}` : running ? "rocky is working" : joins ? `${full!.label} limit full · adds to queued · ${when(full!.at)}` : queues ? `${full!.label} limit full · queues until ${when(full!.at)}` : cold ? cold.text : ""}
               </span>
               <span className={`hidden text-xs sm:inline ${cold ? "text-warn" : "text-faint"}`} title={cold ? cold.title : undefined}>
                 {cold
@@ -458,6 +461,8 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                   ? `parked on ${parked.provider} · Enter steers (delivered at the resume) · Ctrl+Enter after this turn · Esc cancels`
                   : running
                   ? "rocky is working · Enter steers · Ctrl+Enter after this turn · Esc stops"
+                  : joins
+                  ? `${full!.label} limit full · Enter steers (joins the queued message) · Ctrl+Enter own turn · after ${when(full!.at)} (${until(full!.at)})`
                   : queues
                     ? `${full!.label} limit full · Enter queues until ${when(full!.at)} (${until(full!.at)})`
                     : channel
@@ -516,12 +521,16 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                     {scheduling && canSend && <ScheduleMenu resets={resets} usageError={usage?.error ?? null} onPick={(window) => submit({ window })} onClose={() => setScheduling(false)} />}
                   </div>
                 )}
-                {running && (
+                {(running || joins) && (
                   <button
                     type="button"
                     disabled={!canSend}
                     onClick={() => submit({ after: true })}
-                    title="After this turn, as its own turn (Ctrl+Enter): a steer runs inside this turn, whose tool context keeps growing"
+                    title={
+                      running
+                        ? "After this turn, as its own turn (Ctrl+Enter): a steer runs inside this turn, whose tool context keeps growing"
+                        : "Queue as its own turn after the reset (Ctrl+Enter), not joined into the queued message"
+                    }
                     className="grid size-8 place-items-center rounded-full bg-elevated text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-accent-glow hover:text-fg hover:ring-accent-dim disabled:bg-transparent disabled:text-faint disabled:ring-line"
                   >
                     <ListPlus size={16} />
@@ -538,11 +547,11 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                   </button>
                 )}
                 <button
-                  title={running ? (asking ? "Answer rocky's question (Enter)" : "Steer: into this turn (Enter)") : queues ? `Queue until ${when(full!.at)} (Enter)` : "Send (Enter)"}
+                  title={running ? (asking ? "Answer rocky's question (Enter)" : "Steer: into this turn (Enter)") : joins ? `Steer: into the queued message, one turn after ${when(full!.at)} (Enter)` : queues ? `Queue until ${when(full!.at)} (Enter)` : "Send (Enter)"}
                   disabled={!canSend}
                   className="grid size-8 place-items-center rounded-full bg-accent text-base transition-colors hover:bg-accent-light disabled:bg-elevated disabled:text-faint"
                 >
-                  {running ? <CornerDownRight size={16} strokeWidth={2.5} /> : queues ? <Clock size={16} strokeWidth={2.5} /> : <ArrowUp size={17} strokeWidth={2.5} />}
+                  {running || joins ? <CornerDownRight size={16} strokeWidth={2.5} /> : queues ? <Clock size={16} strokeWidth={2.5} /> : <ArrowUp size={17} strokeWidth={2.5} />}
                 </button>
               </div>
             </div>

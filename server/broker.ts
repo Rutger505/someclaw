@@ -5,7 +5,7 @@ import { AGENT, api, chatSocket, GatewayError, gatewayDown, tokenValid, truncate
 import { appendTools, appendTurn, readTools, readTurns, save, state, truncateTools, truncateTurns } from "./state";
 import { generateTitle, TITLE_PREFIX } from "./title";
 import { onUsage, pollUsage, startUsagePoller, usage } from "./usage";
-import { anthropic, dropTurnResumes, holdFor, parseLimits, parseParked } from "../shared/limits";
+import { anthropic, dropTurnResumes, holdFor, joinHeld, parseLimits, parseParked } from "../shared/limits";
 import { search } from "./search";
 import { previewText } from "../shared/attachments";
 import { issueSummary, messageIssue } from "../shared/todos";
@@ -1434,14 +1434,18 @@ function resumeNow(id: string) {
 }
 
 /** Message while the conversation's provider is limited (holdFor): held until the reset instead of a turn that only
- * gets parked. Joins the conversation's wait when it has one. False: not limited, send it now. */
-function queueMessage(id: string, text: string) {
+ * gets parked. Joins the conversation's wait when it has one; `join` (composer Enter = steer) goes into its last held
+ * message instead of its own entry. False: not limited, send it now. */
+function queueMessage(id: string, text: string, join = false): false | "held" | "joined" {
   const provider = providerOf(id);
   const hold = holdFor(provider, usage().windows, limits.providers);
   if (!hold) return false;
   const r = state.resume[id];
-  if (r) (r.queued ??= []).push(text);
-  else {
+  const into = join ? joinHeld(r, text) : null;
+  if (into !== null) console.log(`broker: ${id}: Enter-steer joined into held message ${into + 1}/${r!.queued!.length}, one turn after the reset`);
+  else if (join) console.debug(`broker: ${id}: Enter-steer at a hold, nothing held yet: queued as its own message`);
+  if (into === null && r) (r.queued ??= []).push(text);
+  else if (!r) {
     const at = new Date(Date.parse(hold.at) + RESUME_MARGIN_MS).toISOString();
     const why = hold.source === "usage" ? `${hold.window} usage at 100%, resets ${hold.at}` : `${provider} rate limited until ${hold.at} (ZeroClaw 429${hold.window ? `, ${hold.window}` : ""})`;
     state.resume[id] = { at, reason: `${why}: queued until then`, attempt: 0, ...(hold.source === "usage" && { window: hold.window }), queued: [text], queuedOnly: true, provider, source: hold.source };
@@ -1450,12 +1454,13 @@ function queueMessage(id: string, text: string) {
   }
   save();
   console.log(`broker: ${id}: message held for ${provider ?? "unknown provider"} (${hold.source}) until ${state.resume[id]!.at} (${state.resume[id]!.queued!.length} held)`);
-  return true;
+  return into === null ? "held" : "joined";
 }
 
 // ---------- outbox: one message per turn ----------
 // Queued (full window) and scheduled messages go out one turn each, never joined: a turn's tool calls stay in its
-// context until it ends, so several tasks in one message cost far more tokens than the same tasks one by one.
+// context until it ends, so several tasks in one message cost far more tokens than the same tasks one by one. Only an
+// explicit Enter-steer at a hold joins (queueMessage `join`).
 
 function takeOutbox(id: string) {
   const items = state.outbox[id]?.items ?? [];
@@ -1655,8 +1660,9 @@ function rotateFresh() {
 type Fail = (message: string) => void;
 
 // No queue: a message while rocky works goes straight into the running turn (steer, the gateway folds it in).
-/** Returns what happened (handoffs report it), undefined when refused (fail) or empty. */
-async function sendText(id: string, raw: string, fail: Fail): Promise<string | undefined> {
+/** Returns what happened (handoffs report it), undefined when refused (fail) or empty. join: steer semantics at a
+ * rate-limit hold too (composer Enter): into the last held message; false (enqueue) keeps it a turn of its own. */
+async function sendText(id: string, raw: string, fail: Fail, join = false): Promise<string | undefined> {
   const text = raw.trim();
   if (!text) return;
   if (id === state.fresh) rotateFresh();
@@ -1673,16 +1679,28 @@ async function sendText(id: string, raw: string, fail: Fail): Promise<string | u
   }
   if (c.status !== "running") {
     await Promise.all([refreshLimits(), loadDefaultModel()]); // cached, refetched only when stale
-    if (queueMessage(id, text)) {
+    // The reset fired during that await and the held message runs now: treated like any running turn (Enter steers
+    // it, Ctrl+Enter goes after it), never a second turn on top of it.
+    if ((c.status as Conv["status"]) === "running") {
+      console.log(`broker: ${id}: a turn started while this message was on its way (held message released?), ${join ? "steering it" : "queued after it"}`);
+      if (!join) return enqueue(id, text, fail);
+    }
+  }
+  if (c.status !== "running") {
+    const held = queueMessage(id, text, join);
+    if (held) {
       broadcastList();
-      return "queued until the rate limit resets";
+      return held === "joined" ? "joined into the message queued until the rate limit resets" : "queued until the rate limit resets";
     }
     const r = state.resume[id];
     if (r) {
-      // Reset passed before the wait fired: queued messages go first, one turn each, then this.
-      (r.queued ??= []).push(text);
+      // Reset passed before the wait fired: queued messages go first, one turn each, then this (Enter: joined into
+      // the last of them).
+      const into = join ? joinHeld(r, text) : null;
+      if (into === null) (r.queued ??= []).push(text);
+      else console.log(`broker: ${id}: Enter-steer joined into held message ${into + 1}/${r.queued!.length}, reset passed: sending now`);
       resumeNow(id);
-      return "queued behind the rate-limited messages, sending now";
+      return into === null ? "queued behind the rate-limited messages, sending now" : "joined into the rate-limited message, sending now";
     }
     if (channel) {
       const out = state.outbox[id];
@@ -1757,6 +1775,7 @@ async function enqueue(id: string, raw: string, fail: Fail): Promise<string | un
   const ro = await notListed();
   if (ro) return void fail(ro);
   const c = conv(id);
+  // idle: sendText without join, so at a rate-limit hold it's its own held message (Ctrl+Enter, handoffs)
   if (c.status !== "running" && !c.finishing && !runningElsewhere.has(id)) return sendText(id, text, fail);
   (state.outbox[id] ??= { items: [], held: null }).items.push(text);
   save();
@@ -1815,7 +1834,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
 
     // No queue: a message while rocky works goes straight into the running turn (steer, the gateway folds it in).
     case "send":
-      return void (await sendText(m.id, m.text, fail));
+      return void (await sendText(m.id, m.text, fail, true));
     case "enqueue":
       return void (await enqueue(m.id, m.text, fail));
 

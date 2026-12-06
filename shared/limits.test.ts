@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { anthropic, dropTurnResumes, holdFor, parseLimits, parseParked } from "./limits";
+import { anthropic, dropTurnResumes, holdFor, joinHeld, parseLimits, parseParked } from "./limits";
 import type { Resume, UsageWindow } from "./protocol";
 
 const NOW = Date.parse("2026-12-06T14:00:00Z");
@@ -61,4 +61,29 @@ test("dropTurnResumes: old turn resumes go (queued kept for the outbox), queued 
   };
   expect(dropTurnResumes(resume)).toEqual([{ id: "old", queued: ["later"] }, { id: "bare", queued: [] }]);
   expect(Object.keys(resume)).toEqual(["q"]);
+});
+
+describe("joinHeld", () => {
+  const held = (queued?: string[]): Resume => ({ at: "2026-12-06T16:01:00.000Z", reason: "r", attempt: 0, queued, queuedOnly: true });
+
+  test("joins into the last held message only", () => {
+    const r = held(["one", "two"]);
+    expect(joinHeld(r, "three")).toBe(1);
+    expect(r.queued).toEqual(["one", "two\n\nthree"]);
+  });
+
+  test("again: still one message", () => {
+    const r = held(["one"]);
+    joinHeld(r, "two");
+    joinHeld(r, "[IMAGE:/u/x.png]\nthree");
+    expect(r.queued).toEqual(["[IMAGE:/u/x.png]\none\n\ntwo\n\nthree"]);
+  });
+
+  test("nothing held: null, untouched", () => {
+    expect(joinHeld(undefined, "x")).toBeNull();
+    const r = held([]);
+    expect(joinHeld(r, "x")).toBeNull();
+    expect(r.queued).toEqual([]);
+    expect(joinHeld(held(), "x")).toBeNull();
+  });
 });

@@ -23,7 +23,7 @@ export type Resume = {
   attempt: number;
   /** Attempts before the broker gives up (absent in waits saved by older versions). */
   max?: number;
-  /** Messages typed while rate-limited: sent at `at`, one turn each (outbox). */
+  /** Messages typed while rate-limited: sent at `at`, one turn each (outbox). Enter-steer joins into the last one. */
   queued?: string[];
   /** Usage window that is full (absent: short limit / reset unknown, or a wait saved by an older version). */
   window?: string;
@@ -168,9 +168,11 @@ export type Draft = { text: string; files: Attachment[] };
 export type ClientMsg =
   | { type: "subscribe"; id: string | null }
   /** Idle: starts a turn. Running: steers, i.e. goes into the running turn right away (the gateway folds it in);
-   * answers rocky's open ask_user question instead when there is one. */
+   * answers rocky's open ask_user question instead when there is one. Rate-limit hold: joined into the last held
+   * message (one turn after the reset), held as its own when none is. */
   | ({ type: "send"; id: string; text: string } & Delivered)
-  /** Running: goes out after this turn, as its own turn (outbox). Idle: same as send. */
+  /** Running: goes out after this turn, as its own turn (outbox). Idle: same as send, but at a rate-limit hold always
+   * its own held message (never joined). */
   | ({ type: "enqueue"; id: string; text: string } & Delivered)
   /** Answer the running turn's ask_user question (gateway ask_user frame, zeroclaw-patches 0003). */
   | { type: "answer"; id: string; request_id: string; answer: string }
