@@ -360,6 +360,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             {conv?.outbox && (
               <OutboxList
                 outbox={conv.outbox}
+                channel={channel}
                 running={running}
                 onNow={() => send({ type: "flush", id })}
                 onCancel={() => {
@@ -1075,8 +1076,9 @@ function HeldBubble({ label, text, tone, onEdit }: { label: React.ReactNode; tex
 }
 
 /** Messages that go out one turn each after the running turn (queued at a reset, scheduled). */
-function OutboxList({ outbox, running, onNow, onCancel, onEdit }: { outbox: Outbox; running: boolean; onNow: () => void; onCancel: () => void; onEdit: (index: number) => void }) {
+function OutboxList({ outbox, channel, running, onNow, onCancel, onEdit }: { outbox: Outbox; channel: string | null; running: boolean; onNow: () => void; onCancel: () => void; onEdit: (index: number) => void }) {
   const n = outbox.items.length;
+  const via = channel?.split(".")[0] ?? "channel";
   return (
     <div className="flex flex-col gap-2">
       {outbox.items.map((q, i) => (
@@ -1091,6 +1093,20 @@ function OutboxList({ outbox, running, onNow, onCancel, onEdit }: { outbox: Outb
           </div>
           <button onClick={onNow} title="Send the next one now" className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-elevated hover:text-fg">
             <Send size={13} /> Send next
+          </button>
+          <button onClick={onCancel} title="Cancel: back into the composer" className="-mr-1 grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg">
+            <X size={14} />
+          </button>
+        </div>
+      ) : outbox.wait ? (
+        <div className="flex items-center gap-2.5 rounded-xl border border-line-strong bg-surface px-3.5 py-2.5 text-sm">
+          <Clock size={16} className="shrink-0 text-muted" />
+          <div className="min-w-0 flex-1">
+            <p className="font-medium text-fg">Waiting: {via} conversation unknown to ZeroClaw until a new {via} message arrives</p>
+            <p className="font-mono text-xs break-words text-fg-2">{outbox.wait}</p>
+          </div>
+          <button onClick={onNow} title="Try sending the next one now" className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-elevated hover:text-fg">
+            <Send size={13} /> Retry
           </button>
           <button onClick={onCancel} title="Cancel: back into the composer" className="-mr-1 grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg">
             <X size={14} />
