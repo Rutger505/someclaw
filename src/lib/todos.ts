@@ -87,34 +87,50 @@ export function useTodos() {
 export type IssueState = { detail: IssueDetail | null; stale: boolean; error: Error | null; loading: boolean; retry: () => void };
 
 /**
- * The full issue (body + comments) for `ref`, fetched as soon as it's picked so sending is instant. Shows the cached copy
- * (`issue:<repo>#<n>`) right away, swaps in the server's when it arrives and writes that back.
+ * Issue details this page already has (IndexedDB copy or server's), so a new useIssue for the same issue renders it on
+ * its first frame: the issue slot becomes the thread's first message on send without a loading flash. at: when the
+ * server's copy arrived (absent for the IndexedDB one).
+ */
+const known = new Map<string, { detail: IssueDetail; at?: number }>();
+/** A server copy this young is shown as is on mount, without refetching (the slot → thread switch right after send). */
+const FRESH_MS = 60_000;
+
+/**
+ * The full issue (body + comments) for `ref`, fetched as soon as it's picked so sending is instant. Shows the copy this
+ * page already has, else the cached one (`issue:<repo>#<n>`), right away, swaps in the server's when it arrives and
+ * writes that back.
  */
 export function useIssue(ref: IssueRef | null): IssueState {
-  const [detail, setDetail] = useState<IssueDetail | null>(null);
-  const [stale, setStale] = useState(false);
+  const key = ref ? `${ref.repo}#${ref.number}` : "";
+  const [detail, setDetail] = useState<IssueDetail | null>(() => known.get(key)?.detail ?? null);
+  const [stale, setStale] = useState(() => !!known.get(key) && !known.get(key)!.at);
   const [error, setError] = useState<Error | null>(null);
   const [loading, setLoading] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const key = ref ? `${ref.repo}#${ref.number}` : "";
-  // Detail survives a retry (attempt): only a different issue clears it.
+  // Detail survives a retry (attempt): only a different issue replaces it.
   const shown = useRef("");
 
   useEffect(() => {
     setError(null);
     const changed = shown.current !== key;
+    const have = known.get(key);
     if (changed) {
       shown.current = key;
-      setDetail(null);
-      setStale(false);
+      setDetail(have?.detail ?? null);
+      setStale(!!have && !have.at);
     }
     if (!ref) return void setLoading(false);
+    if (changed && have?.at && Date.now() - have.at < FRESH_MS) {
+      console.debug(`todos: issue ${key} fetched ${Date.now() - have.at} ms ago, not refetching`);
+      return void setLoading(false);
+    }
     let live = true;
     let fresh = false;
-    if (changed)
+    if (changed && !have)
       void cacheGet<IssueDetail>(`issue:${key}`).then((d) => {
         if (!live || fresh || !d) return;
         console.debug(`todos: issue ${key} from cache`);
+        if (!known.get(key)?.at) known.set(key, { detail: d });
         setDetail(d);
         setStale(true);
       });
@@ -129,6 +145,7 @@ export function useIssue(ref: IssueRef | null): IssueState {
         if (!res.ok) throw new HttpError(res.status, `GET ${path}: ${res.status} ${await res.text()}`);
         const d: IssueDetail = await res.json();
         fresh = true;
+        known.set(key, { detail: d, at: Date.now() });
         setDetail(d);
         setStale(false);
         setError(null);
@@ -163,6 +180,9 @@ export function useIssue(ref: IssueRef | null): IssueState {
     };
   }, [key, attempt]);
 
-  const mine = detail && `${detail.repo}#${detail.number}` === key ? detail : null;
-  return { detail: mine, stale: !!mine && stale, error, loading, retry: () => setAttempt((n) => n + 1) };
+  // ref changed, effect not run yet: the known copy of the new issue, not the old one's (nor a blank frame)
+  const own = detail && `${detail.repo}#${detail.number}` === key;
+  const have = own ? null : known.get(key);
+  const mine = own ? detail : (have?.detail ?? null);
+  return { detail: mine, stale: own ? stale : !!have && !have.at, error, loading, retry: () => setAttempt((n) => n + 1) };
 }
