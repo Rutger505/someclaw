@@ -1,7 +1,7 @@
 // GitHub-like issue page (title, state, timeline of body + comments, labels/assignees column) for the new-conversation
-// slot, a user message's issue chip and a conversation's issue panel (Ctrl+Shift+1). Body and comments render with the assistant's Markdown.
+// slot, the user message a conversation started with and a conversation's issue panel (Ctrl+Shift+1). Body and comments render with the assistant's Markdown.
 import { useEffect, useLayoutEffect, useRef } from "react";
-import { ChevronDown, ChevronRight, CircleCheck, CircleDot, ExternalLink, Loader, RotateCcw, X } from "lucide-react";
+import { CircleCheck, CircleDot, ExternalLink, Loader, RotateCcw, X } from "lucide-react";
 import type { IssueDetail, IssueMark, IssueRef, TodoLabel } from "../../shared/todos";
 import { ago, when } from "../lib/time";
 import { useIssue, type IssueState } from "../lib/todos";
@@ -140,33 +140,10 @@ function Label({ l }: { l: TodoLabel }) {
   );
 }
 
-/** A user message's issue as a compact "repo#n title" chip; toggles IssueDetails. */
-export function IssueChip({ mark, open, onToggle }: { mark: IssueMark; open: boolean; onToggle: () => void }) {
-  return (
-    <button
-      type="button"
-      onClick={onToggle}
-      aria-expanded={open}
-      title={open ? "Hide the issue" : "Show the issue sent along with this message"}
-      className="flex max-w-full items-center gap-1.5 rounded-full border border-line-strong bg-surface px-2.5 py-1 text-xs text-fg-2 transition-colors hover:bg-elevated hover:text-fg"
-    >
-      <CircleDot size={13} className="shrink-0 text-ok" />
-      <span className="shrink-0 font-mono text-muted">{mark.repo}#{mark.number}</span>
-      <span className="min-w-0 truncate">{mark.title}</span>
-      {open ? <ChevronDown size={13} className="shrink-0" /> : <ChevronRight size={13} className="shrink-0" />}
-    </button>
-  );
-}
-
-/** Expanded chip: the issue (useIssue: cached, then fresh), the markdown the message carried when that fails uncached. */
-export function IssueDetails({ mark }: { mark: IssueMark }) {
+/** A user message's issue, rendered exactly like the new-conversation slot (useIssue: cached, then fresh); the markdown the message carried when that fails uncached. */
+export function MessageIssue({ mark }: { mark: IssueMark }) {
   const ref: IssueRef = { repo: mark.repo, number: mark.number, title: mark.title, url: mark.url };
-  const state = useIssue(ref);
-  return (
-    <div className="w-full rounded-2xl border border-line bg-surface/60 p-4">
-      <IssueView issue={ref} state={state} fallback={mark.context} />
-    </div>
-  );
+  return <IssueView issue={ref} state={useIssue(ref)} fallback={mark.context} />;
 }
 
 /**

@@ -23,7 +23,7 @@ export type Item =
   | { kind: "ask"; requestId: string; question: string; choices: string[]; answer?: string; outcome?: string; open: boolean }
   | { kind: "meta"; text: string; error?: boolean };
 
-/** User message text without its hidden blocks: <issue> (shown as a chip), <handoff>. */
+/** User message text without its hidden blocks: <issue> (shown as the issue above the message), <handoff>. */
 function userParts(content: string) {
   const { text, issue } = parseIssueMessage(content);
   return { ...parseHandoff(text), ...(issue && { issue }) };

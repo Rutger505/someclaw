@@ -18,7 +18,7 @@ import { AttachmentChip } from "./Attachments";
 import { editDraft, editDraftElsewhere, getDraft, onDraft } from "../lib/drafts";
 import type { IssueState } from "../lib/todos";
 import { issueSummary, withIssue, type IssueRef } from "../../shared/todos";
-import { IssueChip, IssueDetails, IssuePanel, IssueView } from "./Issue";
+import { IssuePanel, IssueView, MessageIssue } from "./Issue";
 
 /** stop: stops the running turn; its outbox (messages after it) goes back into the composer. */
 export type ChatHandle = { focus: () => void; rename: () => void; stop: () => void };
@@ -629,12 +629,15 @@ function Row({ anchor, ...props }: RowProps & { anchor?: number }) {
   );
 }
 
-/** A user message; its issue chip (conversation started from an issue) expands the issue full width below. */
+/**
+ * A user message; its issue (conversation started from one) full width above it, same as the new-conversation slot and
+ * with the column's gap, so nothing moves when the slot becomes this row on send.
+ */
 function UserRow({ item, reset }: { item: Extract<Item, { kind: "user" }>; reset?: Reset }) {
-  const [issueOpen, setIssueOpen] = useState(false);
   const { files, text } = splitAttachments(item.text);
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-5">
+      {item.issue && <MessageIssue mark={item.issue} />}
       <div className="group ml-auto flex max-w-[85%] flex-col items-end gap-1">
         {item.steer && !item.unprocessed && !item.nextTurn && (
           <span className="flex items-center gap-1 text-xs text-accent">
@@ -671,7 +674,6 @@ function UserRow({ item, reset }: { item: Extract<Item, { kind: "user" }>; reset
             <Pin size={12} /> sent along: {item.skills.map((s) => s.name).join(", ")}
           </span>
         )}
-        {item.issue && <IssueChip mark={item.issue} open={issueOpen} onToggle={() => setIssueOpen((x) => !x)} />}
         {files.length > 0 && (
           <div className="flex flex-wrap justify-end gap-1.5">
             {files.map((f) => (
@@ -682,7 +684,6 @@ function UserRow({ item, reset }: { item: Extract<Item, { kind: "user" }>; reset
         {text && <div className="max-w-full rounded-2xl rounded-br-md bg-elevated px-4 py-2.5 whitespace-pre-wrap wrap-anywhere ring-1 ring-line">{text}</div>}
         <Actions text={item.text} reset={reset} sent={item.sent} />
       </div>
-      {issueOpen && item.issue && <IssueDetails mark={item.issue} />}
     </div>
   );
 }

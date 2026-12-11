@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { GatewayEvent } from "../../shared/protocol";
 import type { Snapshot } from "./broker";
+import { withIssue, type IssueDetail } from "../../shared/todos";
 import { buildItems, type Item, type Tool } from "./items";
 
 const snap = (p: Partial<Snapshot>): Snapshot => ({ id: "c", history: [], tools: [], turns: [], turn: [], historyError: null, model: null, ...p });
@@ -78,4 +79,13 @@ test("turn_timeout error frame: real error with its budget", () => {
 test("streamed reply gets the done frame's time", () => {
   const s = { history: [], tools: [], turns: [], turn: [{ type: "chunk", content: "hey" }, { type: "done", time: "2026-12-05T23:00:00Z" }] } as unknown as Snapshot;
   expect(buildItems(s).at(-1)).toMatchObject({ kind: "agent", text: "hey", sent: "2026-12-05T23:00:00Z" });
+});
+
+test("user message with an <issue> block: item.issue set, text without the block", () => {
+  const detail: IssueDetail = { repo: "Rutger505/someclaw", number: 7, title: 'Fix "x" & y', url: "https://github.com/Rutger505/someclaw/issues/7", state: "OPEN", labels: [], assignees: [], author: "Rutger505", createdAt: "2026-12-01T10:00:00Z", body: "Steps:\n1. open", comments: [] };
+  const items = buildItems(snap({ history: [{ role: "user", content: withIssue(detail, "test"), created_at: "2026-12-11T21:00:00Z" }] }));
+  const user = items.find((x) => x.kind === "user");
+  expect(user?.kind === "user" && user.text).toBe("test");
+  expect(user?.kind === "user" && user.issue).toMatchObject({ repo: detail.repo, number: 7, title: detail.title, url: detail.url });
+  expect(user?.kind === "user" && user.issue?.context).toContain("Steps:\n1. open");
 });
