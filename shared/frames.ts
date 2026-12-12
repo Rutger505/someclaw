@@ -48,3 +48,11 @@ export function doneUsage(done: GatewayEvent): Omit<TurnModel, "at" | "ms"> {
     subOutput: num(done.subagent_output_tokens),
   };
 }
+
+/** Prompt of a running turn from a `/api/sessions/running` entry (zeroclaw-patches 0026): `prompt` + `prompt_at`.
+ * Null when the gateway doesn't know it (older ZeroClaw, journal off). Time: prompt_at, else null. */
+export function runningPrompt(r: { prompt?: unknown; prompt_at?: unknown }): { text: string; time: string | null } | null {
+  if (typeof r.prompt !== "string" || !r.prompt) return null;
+  const at = typeof r.prompt_at === "string" && !Number.isNaN(Date.parse(r.prompt_at)) ? new Date(r.prompt_at).toISOString() : null;
+  return { text: r.prompt, time: at };
+}

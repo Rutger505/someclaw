@@ -12,7 +12,7 @@ import { openAsk, Questions, questionEvent } from "./questions";
 import { joinMessages, previewText } from "../shared/attachments";
 import { issueSummary, messageIssue } from "../shared/todos";
 import { keepSubagentEvent } from "../shared/subagent";
-import { doneUsage, errorText, grownIdle, rateLimited } from "../shared/frames";
+import { doneUsage, errorText, grownIdle, rateLimited, runningPrompt } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
 import { channelCommand } from "../shared/commands";
 import { applySteer, carriedSteers, inRecentHistory, keptChannels, missingAfterReplay, OPEN_REFUSALS, reconnectDelay, refusalText, SEND_REFUSALS, sessionUnknown, shown } from "../shared/channel";
@@ -243,6 +243,9 @@ function markSeen(id: string) {
   }
 }
 
+/** `/api/sessions/running` entry; parked/resume_at: zeroclaw-patches 0020, prompt/prompt_at: 0026. */
+type RunningEntry = { session_id: string; parked?: boolean; resume_at?: string; prompt?: unknown; prompt_at?: unknown };
+
 let refreshing: Promise<void> | null = null;
 function refresh() {
   return (refreshing ??= (async () => {
@@ -251,14 +254,15 @@ function refresh() {
       if (!token) throw new Error("no gateway token yet: open someclaw in a browser and pair");
       const [all, running] = await Promise.all([
         api<{ sessions: GatewaySession[] }>(token, "/api/sessions"),
-        api<{ sessions: { session_id: string; parked?: boolean; resume_at?: string }[] }>(token, "/api/sessions/running"),
+        api<{ sessions: RunningEntry[] }>(token, "/api/sessions/running"),
       ]);
       sessions = all.sessions.filter((s) => s.agent_alias === AGENT && !s.session_id.startsWith(TITLE_PREFIX));
       runningElsewhere = new Set(running.sessions.map((s) => s.session_id).filter((id) => convs.get(id)?.status !== "running"));
       // parked on a 429 (zeroclaw-patches 0020) and not followed here: follow it, so the resumed run streams in
+      const entries = new Map(running.sessions.map((r) => [r.session_id, r]));
       for (const r of running.sessions) if (r.parked && runningElsewhere.has(r.session_id) && session(r.session_id)) {
         runningElsewhere.delete(r.session_id);
-        adoptRunning(r.session_id, `parked turn on the gateway (resumes ${r.resume_at ?? "?"})`);
+        adoptRunning(r.session_id, `parked turn on the gateway (resumes ${r.resume_at ?? "?"})`, runningPrompt(r));
       }
       void refreshLimits();
       void loadDefaultModel();
@@ -277,7 +281,7 @@ function refresh() {
       // socket open): attach, so its live output shows. After refreshOutboxes: that path knows the prompt.
       for (const id of [...runningElsewhere]) if (session(id) && !channelOf(id) && !convs.get(id)?.finishing) {
         runningElsewhere.delete(id);
-        adoptRunning(id, "running on the gateway, not followed here");
+        adoptRunning(id, "running on the gateway, not followed here", runningPrompt(entries.get(id) ?? {}));
       }
       backfillFirst();
       backfillTitles();
@@ -693,7 +697,7 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
 
 /** Running-turn state for a new turn: prompt shown (the gateway stores it only at turn end) and kept in state.inflight.
  * text null: channel turn (its prompt is in the history from the start, the socket reattaches by itself). */
-function begin(c: Conv, text: string | null, extra: { next_turn?: true } = {}) {
+function begin(c: Conv, text: string | null, extra: { next_turn?: true; time?: string } = {}) {
   c.gen = (c.gen ?? 0) + 1;
   c.status = "running";
   c.error = null;
@@ -710,7 +714,7 @@ function begin(c: Conv, text: string | null, extra: { next_turn?: true } = {}) {
   c.restore = [];
   c.resumeMark = c.expectUntil = undefined;
   if (text !== null) {
-    const time = new Date(c.startedAt).toISOString();
+    const time = extra.time ?? new Date(c.startedAt).toISOString(); // time: prompt of an adopted turn
     state.inflight[c.id] = { text, startedAt: c.startedAt, time };
     noteFirst(c.id, text);
     save();
@@ -1366,11 +1370,16 @@ function armParkCheck(c: Conv) {
 /** Turn found running on the gateway (list poll) without being followed here: someclaw restarted, or started elsewhere
  * (outbox API, cron, dashboard; parked: also WhatsApp). Attaching streams it; parked: its park details and, later, the
  * resumed run. */
-function adoptRunning(id: string, why: string) {
+function adoptRunning(id: string, why: string, prompt: { text: string; time: string | null } | null) {
   const c = conv(id);
-  console.log(`broker: ${id}: ${why}, following it`);
-  begin(c, null);
-  if (session(id)?.channel_id) {
+  const channel = !!session(id)?.channel_id;
+  // gateway turn: its prompt (zeroclaw-patches 0026) shows + gives preview, issue and title now, not at turn end.
+  // Channel turns have theirs in the history already.
+  const shown = channel ? null : prompt;
+  console.log(`broker: ${id}: ${why}, following it${channel ? "" : shown ? " (prompt known)" : " (prompt unknown until it ends)"}`);
+  begin(c, shown?.text ?? null, shown?.time ? { time: shown.time } : {});
+  if (shown) autoTitle(c, [{ role: "user", content: shown.text, created_at: shown.time ?? new Date().toISOString() }]);
+  if (channel) {
     upstream(c).then(() => armStartCheck(c), () => {}); // failures: channelClosed() retries
     return;
   }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { doneUsage, errorText, rateLimited } from "./frames";
+import { doneUsage, errorText, rateLimited, runningPrompt } from "./frames";
 
 test("turn_timeout: shown with its budget, never retried", () => {
   const m = { type: "error", code: "turn_timeout", budget_secs: 1800 };
@@ -42,4 +42,12 @@ describe("doneUsage", () => {
   test("missing usage stays undefined (old ZeroClaw / channel turns)", () => {
     expect(doneUsage({ type: "done" })).toMatchObject({ input: undefined, cached: undefined, written: undefined, last: undefined });
   });
+});
+
+test("runningPrompt: prompt + normalized time, null without a prompt (older ZeroClaw)", () => {
+  expect(runningPrompt({ prompt: "hi", prompt_at: "2026-12-12T16:43:05.407206582+00:00" })).toEqual({ text: "hi", time: "2026-12-12T16:43:05.407Z" });
+  expect(runningPrompt({ prompt: "hi", prompt_at: "nope" })).toEqual({ text: "hi", time: null });
+  expect(runningPrompt({ prompt: "hi" })).toEqual({ text: "hi", time: null });
+  expect(runningPrompt({ prompt: "" })).toBeNull();
+  expect(runningPrompt({})).toBeNull();
 });
