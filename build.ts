@@ -20,11 +20,11 @@ async function build() {
     for (const l of res.logs) console.error(l);
     return false;
   }
-  // public/: PWA manifest + icons, fixed names (served no-cache). Linked here: Bun's HTML bundler tries to resolve
+  // public/: PWA manifest + icons, fixed names (served no-cache; Firefox Android caches icons by URL regardless, so a new icon needs a new file name). Linked here: Bun's HTML bundler tries to resolve
   // every <link href> in src/index.html as a file to bundle.
   cpSync(`${root}/public`, `${root}/dist.tmp`, { recursive: true });
   const html = `${root}/dist.tmp/index.html`;
-  const links = '<link rel="icon" type="image/png" href="/favicon.png"><link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/apple-touch-icon.png">';
+  const links = '<link rel="icon" type="image/png" href="/rocky-favicon.png"><link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/rocky-apple-touch-icon.png">';
   writeFileSync(html, readFileSync(html, "utf8").replace("</head>", `${links}</head>`));
   // swap in one rename so the server never serves a half-written dist/
   rmSync(`${root}/dist`, { recursive: true, force: true });
