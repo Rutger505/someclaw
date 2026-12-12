@@ -35,12 +35,13 @@ describe("doneUsage", () => {
       input_tokens: 300,
       output_tokens: 20,
       last_input_tokens: 120,
+      first_input_tokens: 40,
       usage_by_provider: [{ cached_input_tokens: 100, cache_creation_input_tokens: 30 }, { cached_input_tokens: 50, cache_creation_input_tokens: 0 }],
     });
-    expect(u).toMatchObject({ provider: "anthropic.opus", model: "claude", input: 300, cached: 150, written: 30, last: 120, output: 20 });
+    expect(u).toMatchObject({ provider: "anthropic.opus", model: "claude", input: 300, cached: 150, written: 30, last: 120, first: 40, output: 20 });
   });
   test("missing usage stays undefined (old ZeroClaw / channel turns)", () => {
-    expect(doneUsage({ type: "done" })).toMatchObject({ input: undefined, cached: undefined, written: undefined, last: undefined });
+    expect(doneUsage({ type: "done" })).toMatchObject({ input: undefined, cached: undefined, written: undefined, last: undefined, first: undefined });
   });
 });
 

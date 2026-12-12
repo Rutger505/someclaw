@@ -17,13 +17,20 @@ export const parseSent = (iso: string) => Date.parse(iso.replace(/(\.\d{3})\d+/,
 export type CacheState = {
   /** ms epoch the cache expires (last model call + TTL). */
   expires: number;
-  /** Input tokens of the last model call: the prefix the next send re-sends. Absent for turns saved before it was stored. */
+  /** Prefix the next send re-sends, in tokens. Absent for turns saved before last_input_tokens was stored. */
   tokens?: number;
+  /** first: the reply's turn's first model call + the reply (exact prefix: history keeps user messages + final answers).
+   * last: input of a turn's last model call (zeroclaw before patch 0027, channel turns); includes that turn's tool output. */
+  basis?: "first" | "last";
 };
+
+/** Rough tokens of a text: ~4 chars per token. */
+export const textTokens = (text: string) => Math.ceil(text.length / 4);
 
 /**
  * Cache state after the conversation's last reply, or null without one (nothing cached yet).
- * Last model call ≈ the last reply's stored time (it ends the turn); tokens from that reply's turn, else the latest turn with them.
+ * Last model call ≈ the last reply's stored time (it ends the turn). Tokens: that reply's turn's first call + the reply;
+ * else its last call; else the latest turn's last call.
  */
 export function cacheState(items: Item[], turns: TurnModel[], ttl: number): CacheState | null {
   // a turn is running: its model calls keep the cache warm
@@ -38,10 +45,11 @@ export function cacheState(items: Item[], turns: TurnModel[], ttl: number): Cach
     if (it.kind !== "agent" || !it.sent) continue;
     const at = parseSent(it.sent);
     if (isNaN(at)) return null;
-    const own = it.turn?.last;
+    const expires = at + ttl * 1000;
+    if (it.turn?.first !== undefined) return { expires, tokens: it.turn.first + textTokens(it.text), basis: "first" };
     const latest = [...turns].sort((a, b) => b.at - a.at).find((t) => t.last !== undefined)?.last;
-    const tokens = own ?? latest;
-    return { expires: at + ttl * 1000, ...(tokens !== undefined && { tokens }) };
+    const tokens = it.turn?.last ?? latest;
+    return { expires, ...(tokens !== undefined && { tokens, basis: "last" as const }) };
   }
   return null;
 }

@@ -31,7 +31,7 @@ export function grownIdle(counts: Map<string, number>, sessions: { session_id: s
   return grown;
 }
 
-/** Model + tokens of a done frame (cache writes: zeroclaw-patches 0018, undefined before). Served ref/model differ from the configured one on a fallback. */
+/** Model + tokens of a done frame (cache writes: zeroclaw-patches 0018, first call's input: 0027; undefined before). Served ref/model differ from the configured one on a fallback. */
 export function doneUsage(done: GatewayEvent): Omit<TurnModel, "at" | "ms"> {
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
   const usage = Array.isArray(done.usage_by_provider) ? (done.usage_by_provider as Record<string, unknown>[]) : [];
@@ -43,6 +43,7 @@ export function doneUsage(done: GatewayEvent): Omit<TurnModel, "at" | "ms"> {
     cached: total("cached_input_tokens"),
     written: total("cache_creation_input_tokens"),
     last: num(done.last_input_tokens),
+    first: num(done.first_input_tokens),
     output: num(done.output_tokens),
     subInput: num(done.subagent_input_tokens),
     subOutput: num(done.subagent_output_tokens),
