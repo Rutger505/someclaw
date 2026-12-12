@@ -70,6 +70,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const [renaming, setRenaming] = useState<string | null>(null);
   const input = useRef<EditorHandle>(null);
   const log = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   const stick = useRef(true); // follow new output only while scrolled to the bottom
   const items = useMemo(() => (snap?.id === id ? buildItems(snap) : []), [snap, id]);
   const running = conv?.status === "running";
@@ -114,6 +115,18 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
       log.current.scrollTop = Number(saved);
     } else if (stick.current) log.current.scrollTop = log.current.scrollHeight;
   }, [items]);
+  // Stay pinned on any height change, not only new items: typing dots, outbox, banners, late images, mobile keyboard.
+  useEffect(() => {
+    const el = log.current;
+    const inner = content.current;
+    if (!el || !inner) return;
+    const ro = new ResizeObserver(() => {
+      if (stick.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(inner);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   useEffect(() => {
     const hide = () => !stick.current && log.current && sessionStorage.setItem(`scroll.${id}`, String(log.current.scrollTop));
     const show = (e: PageTransitionEvent) => e.persisted && sessionStorage.removeItem(`scroll.${id}`);
@@ -335,7 +348,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
           }}
         >
-          <div className={`${COLUMN} flex flex-col gap-5 py-8`}>
+          <div ref={content} className={`${COLUMN} flex flex-col gap-5 py-8`}>
             {conv?.titleError && <Banner label="Auto-title failed" text={conv.titleError} />}
             {snap?.historyError && <Banner label="History failed to load" text={snap.historyError} />}
             {!snap && <p className="text-sm text-muted">Loading…</p>}
