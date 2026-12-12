@@ -1,4 +1,4 @@
-import { Archive, ArchiveRestore, CalendarClock, ChevronRight, ListOrdered, CircleAlert, CircleCheck, Clock, ExternalLink, Keyboard, Loader, MessageCircle, Plus, RefreshCw, Search as SearchIcon, X } from "lucide-react";
+import { Archive, ArchiveRestore, Bell, BellOff, CalendarClock, ChevronRight, ListOrdered, CircleAlert, CircleCheck, CircleHelp, Clock, ExternalLink, Keyboard, Loader, MessageCircle, Plus, RefreshCw, Search as SearchIcon, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useReducer, useRef, useState } from "react";
 import type { Conversation, Limits, SearchHit, Usage } from "../../shared/protocol";
 import type { IssueRef } from "../../shared/todos";
@@ -6,6 +6,7 @@ import { DASHBOARD_URL } from "../App";
 import type { Link, Search } from "../lib/broker";
 import { HttpError } from "../lib/gateway";
 import { groups, needsAttention, type IssueRepo } from "../lib/groups";
+import { useNotifyPref } from "../lib/notify";
 import { ago, until, when } from "../lib/time";
 import type { useTodos } from "../lib/todos";
 
@@ -18,10 +19,10 @@ const inApp = (fn: () => void) => (e: React.MouseEvent) => {
 
 export const convTitle = (c: Conversation) => c.name ?? c.preview ?? (c.channel ? c.channel : "New conversation");
 
-/** Status as distinct shapes, not just colors: working = spinner, parked = clock, failed = alert, new reply = solid
+/** Status as distinct shapes, not just colors: waiting on an answer (ask_user) = question mark, working = spinner, parked = clock, failed = alert, new reply = solid
  * dot, messages after this turn = numbered list (red: outbox paused), scheduled = calendar clock. `compact` (chat header):
  * no times next to the clocks. */
-export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "status" | "unread" | "parked" | "error" | "outbox" | "scheduled">; compact?: boolean }) {
+export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "status" | "unread" | "parked" | "error" | "outbox" | "scheduled" | "question">; compact?: boolean }) {
   const out = c.outbox?.items.length ?? 0;
   const next = c.scheduled[0];
   return (
@@ -54,7 +55,16 @@ export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "stat
           {!compact && when(c.parked.resume_at)}
         </span>
       )}
-      {c.status === "running" && !c.parked && (
+      {c.status === "running" && c.question && (
+        <span
+          title={`rocky asks: ${c.question.question}\nwaiting until ${when(c.question.deadline)}`}
+          className="flex items-center gap-0.5 rounded bg-accent-glow px-1 font-mono text-[10px] leading-4 text-accent ring-1 ring-accent-dim"
+        >
+          <CircleHelp size={11} className="animate-pulse" />
+          {!compact && "asks"}
+        </span>
+      )}
+      {c.status === "running" && !c.parked && !c.question && (
         <span title="rocky is working">
           <Loader size={13} className="animate-spin text-warn" />
         </span>
@@ -228,11 +238,12 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
           href={DASHBOARD_URL}
           target="_blank"
           rel="noreferrer"
-          className="flex h-8 flex-1 items-center gap-2 rounded-md px-2.5 text-sm text-fg-2 transition-colors hover:bg-elevated hover:text-fg"
+          className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 text-sm whitespace-nowrap text-fg-2 transition-colors hover:bg-elevated hover:text-fg"
         >
-          <ExternalLink size={15} />
+          <ExternalLink size={15} className="shrink-0" />
           ZeroClaw dashboard
         </a>
+        <NotifyToggle />
         <IconButton onClick={onHelp} title="Shortcuts (Ctrl+/)">
           <Keyboard size={16} />
         </IconButton>
@@ -240,6 +251,24 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
     </nav>
   );
 });
+
+/** Browser notifications for rocky's questions (src/lib/notify.ts): permission asked on this click, never on load. */
+function NotifyToggle() {
+  const [pref, toggle] = useNotifyPref();
+  const title =
+    pref === "unsupported"
+      ? "Notifications not supported in this browser"
+      : pref === "denied"
+        ? "Notifications blocked in the browser's site settings"
+        : pref === "on"
+          ? "Notify when rocky asks a question: on (click to turn off)"
+          : "Notify when rocky asks a question: off (click to turn on)";
+  return (
+    <IconButton onClick={() => void toggle()} disabled={pref === "unsupported"} title={title} aria-pressed={pref === "on"}>
+      {pref === "on" ? <Bell size={16} className="text-accent" /> : <BellOff size={16} />}
+    </IconButton>
+  );
+}
 
 type Match = { c: Conversation; title: boolean; hits: SearchHit[]; total: number };
 

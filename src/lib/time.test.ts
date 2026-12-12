@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ago, stamp } from "./time";
+import { ago, stamp, countdown } from "./time";
 
 const now = new Date(2026, 10, 24, 18, 0);
 const t = (d: Date) => d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
@@ -22,4 +22,12 @@ test("ago: minutes, hours, days, weeks, then a date", () => {
   expect(ago(back(15 * 86_400_000), now)).toBe("2w ago");
   expect(ago(new Date(2025, 0, 3).toISOString(), now)).toContain("2025");
   expect(ago("nope", now)).toBe("nope");
+});
+
+test("countdown: m:ss, h:mm:ss, 0:00 once passed", () => {
+  const now = Date.parse("2026-12-12T15:00:00Z");
+  expect(countdown("2026-12-12T15:04:05Z", now)).toBe("4:05");
+  expect(countdown("2026-12-12T15:00:00.400Z", now)).toBe("0:01");
+  expect(countdown("2026-12-12T16:02:03Z", now)).toBe("1:02:03");
+  expect(countdown("2026-12-12T14:59:00Z", now)).toBe("0:00");
 });

@@ -47,3 +47,11 @@ export function ago(iso: string, now = new Date()) {
   const year = d.getFullYear() === now.getFullYear() ? undefined : "numeric";
   return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year });
 }
+
+/** Remaining time as "4:05" (m:ss) or "1:02:03"; "0:00" once passed. */
+export function countdown(iso: string, now = Date.now()) {
+  const s = Math.max(0, Math.ceil((Date.parse(iso) - now) / 1000));
+  const ss = String(s % 60).padStart(2, "0");
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}:${ss}` : `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}:${ss}`;
+}

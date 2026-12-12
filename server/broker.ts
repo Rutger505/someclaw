@@ -8,6 +8,7 @@ import { onUsage, pollUsage, startUsagePoller, usage } from "./usage";
 import { anthropic, holdFor, parseLimits, parseParked, type Hold } from "../shared/limits";
 import { migrateLegacy, outboxBusy, outboxClient, OutboxError, RESUME_MARGIN_MS, retargetItems, routeMissing, toUi, unixSecs, type GwOutbox, type RunAs } from "./outbox";
 import { search } from "./search";
+import { openAsk, Questions, questionEvent } from "./questions";
 import { joinMessages, previewText } from "../shared/attachments";
 import { issueSummary, messageIssue } from "../shared/todos";
 import { keepSubagentEvent } from "../shared/subagent";
@@ -33,6 +34,7 @@ import {
   type Parked,
   type OutboxItem,
   type ProviderLimit,
+  type PendingQuestion,
   type ServerMsg,
 } from "../shared/protocol";
 
@@ -137,6 +139,8 @@ let listDown = false; // last refresh failed because the gateway was down
 let listed = false; // `sessions` loaded at least once (empty before: a channel session would look like a gateway one)
 const counts = new Map<string, number>(); // message_count per session at the last refresh
 const titling = new Set<string>();
+const questions = new Questions();
+let questionTimer: Timer | undefined;
 
 const preview = (text: string) => previewText(issueSummary(parseHandoff(text).text)).slice(0, 200);
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -172,6 +176,7 @@ function toConversation(id: string, s: GatewaySession | undefined): Conversation
     titleError: c?.titleError ?? null,
     titleRuns: state.titleRuns[id] ?? [],
     parked: (c?.status === "running" && c.parked) || null,
+    question: c?.status === "running" && !c.finishing ? questions.pending(c.turn) : null,
     ...outboxOf(id),
   };
 }
@@ -195,9 +200,39 @@ let listTimer: Timer | undefined;
 function broadcastList() {
   clearTimeout(listTimer);
   listTimer = setTimeout(() => {
-    const m: ServerMsg = { type: "conversations", list: conversations(), listError };
+    const list = conversations();
+    noteQuestions(list);
+    const m: ServerMsg = { type: "conversations", list, listError };
     for (const ws of clients) send(ws, m);
   }, 30);
+}
+
+/** Logs ask_user questions opening/closing across all conversations and looks again at the next deadline. */
+function noteQuestions(list: Conversation[]) {
+  const open = new Map<string, PendingQuestion>();
+  for (const c of list) if (c.question) open.set(c.id, c.question);
+  for (const { id, kind, q } of questions.observe(open)) {
+    if (kind === "asked") {
+      console.log(`broker: ${id}: ask_user ${q.request_id} waiting, deadline ${q.deadline} (${q.timeout_secs}s, timeout from ${q.timeout})`);
+      if (q.timeout === "default") console.debug(`broker: ${id}: ask_user ${q.request_id} frame had no timeout_secs, assumed ${q.timeout_secs}s`);
+    } else console.log(`broker: ${id}: ask_user ${q.request_id} no longer waiting (${questionClosed(id, q.request_id)})`);
+  }
+  clearTimeout(questionTimer);
+  const next = questions.nextExpiry();
+  if (next !== null) questionTimer = setTimeout(broadcastList, Math.min(Math.max(next - Date.now(), 0) + 50, MAX_TIMER_MS));
+}
+
+function questionClosed(id: string, requestId: string): string {
+  const c = convs.get(id);
+  if (!c || c.status !== "running" || c.finishing) return "turn ended";
+  const at = c.turn.findIndex((e) => e.type === "ask_user" && e.request_id === requestId);
+  if (at < 0) return "turn events reset";
+  const after = c.turn.slice(at + 1);
+  if (after.some((e) => e.type === "ask_user_answered" && e.request_id === requestId)) return "answered";
+  if (after.some((e) => e.type === "tool_result" && e.name === "ask_user")) return "tool result: timed out or failed";
+  if (after.some((e) => e.type === "ask_user")) return "superseded by a new question";
+  console.warn(`broker: ${id}: ask_user ${requestId} past its deadline with no tool result from the gateway, dropped`);
+  return "expired";
 }
 
 function markSeen(id: string) {
@@ -397,6 +432,8 @@ function emit(id: string, event: GatewayEvent) {
 }
 
 function record(c: Conv, event: GatewayEvent) {
+  event = questions.stamp(event);
+  if (questionEvent(event)) broadcastList();
   const last = c.turn.at(-1);
   if (event.type === "chunk" && last?.type === "chunk") last.content = String(last.content ?? "") + String(event.content ?? "");
   else c.turn.push({ ...event });
@@ -555,13 +592,8 @@ function steerQueued(c: Conv) {
 
 /** request_id of the running turn's ask_user question still waiting for an answer. */
 function openQuestion(c: Conv): string | null {
-  let open: string | null = null;
-  for (const e of c.turn) {
-    if (e.type === "ask_user") open = String(e.request_id);
-    else if (e.type === "ask_user_answered" && e.request_id === open) open = null;
-    else if (e.type === "tool_result" && e.name === "ask_user") open = null; // timed out / failed
-  }
-  return open;
+  const e = openAsk(c.turn);
+  return e ? String(e.request_id) : null;
 }
 
 async function answer(c: Conv, requestId: string, text: string) {

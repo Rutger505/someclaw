@@ -12,6 +12,7 @@ import { groups } from "./lib/groups";
 import { useIssue, useTodos } from "./lib/todos";
 import type { IssueRef } from "../shared/todos";
 import { initialNav, nav } from "./lib/nav";
+import { useQuestionAlerts } from "./lib/notify";
 
 export const DASHBOARD_URL = "https://zeroclaw.homelab.rutgerpronk.com";
 
@@ -103,9 +104,8 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
   useEffect(() => {
     if (wideQuery.matches) localStorage.setItem("sidebar", sidebar ? "1" : "0");
   }, [sidebar]);
-  useEffect(() => {
-    document.title = conv ? `${conv.name ?? "Rocky"} · Rocky` : "Rocky";
-  }, [conv?.name]);
+  // tab title (+ "(n?)" and a favicon dot while rocky waits on answers), question notifications
+  useQuestionAlerts(list, openId, conv ? `${conv.name ?? "Rocky"} · Rocky` : "Rocky", open);
 
   useShortcuts((action, e) => {
     // The list the user sees, in sidebar order: active, issue conversations, archived ones with activity, other archived

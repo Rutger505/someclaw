@@ -4,7 +4,7 @@ import { previewText, splitAttachments, withAttachments, type Attachment } from 
 import { channelCommand, webCommand } from "../../shared/commands";
 import type { ClientMsg, Conversation, Limits, Outbox, Parked, Scheduled, TitleRun, TurnModel, Usage } from "../../shared/protocol";
 import { anthropic, holdFor } from "../../shared/limits";
-import { stamp, until, when } from "../lib/time";
+import { countdown, stamp, until, when } from "../lib/time";
 import type { Snapshot } from "../lib/broker";
 import { uploadFile } from "../lib/gateway";
 import { buildItems, type Item } from "../lib/items";
@@ -742,6 +742,7 @@ function Ask({ item, onAnswer }: { item: Extract<Item, { kind: "ask" }>; onAnswe
       <p className="mb-1 flex items-center gap-1.5 text-xs text-muted">
         <CircleHelp size={13} className={item.open ? "text-accent" : ""} />
         <span className="font-medium text-fg-2">rocky asks</span>
+        {item.open && item.deadline && <AskCountdown deadline={item.deadline} assumed={item.timeout === "default"} />}
       </p>
       <Markdown text={item.question} />
       {item.open && item.choices.length > 0 && (
@@ -786,6 +787,25 @@ function Ask({ item, onAnswer }: { item: Extract<Item, { kind: "ask" }>; onAnswe
       )}
       {item.outcome !== undefined && <p className="mt-2 font-mono text-xs text-err">{item.outcome || "closed without an answer"}</p>}
     </div>
+  );
+}
+
+/** Time left until ZeroClaw stops waiting for the answer (rocky then picks a default himself). */
+function AskCountdown({ deadline, assumed }: { deadline: string; assumed: boolean }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const left = Date.parse(deadline) - now;
+  return (
+    <span
+      title={`ZeroClaw stops waiting at ${new Date(deadline).toLocaleTimeString()}${assumed ? " (no timeout_secs in the frame: ask_user's default 300 s assumed)" : ""}`}
+      className={`ml-auto flex items-center gap-1 font-mono tabular-nums ${left <= 0 ? "text-err" : left < 60_000 ? "text-warn" : "text-muted"}`}
+    >
+      <Clock size={12} />
+      {left > 0 ? `${countdown(deadline, now)} left${assumed ? "?" : ""}` : "timing out"}
+    </span>
   );
 }
 
