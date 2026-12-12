@@ -11,7 +11,7 @@ class Crash extends Component<{ children: ReactNode }, { error?: Error }> {
     if (!error) return this.props.children;
     return (
       <div className="flex h-full flex-col gap-3 p-6">
-        <p className="text-err">someclaw crashed: {error.message}</p>
+        <p className="text-err">Rocky crashed: {error.message}</p>
         <pre className="overflow-auto text-xs text-fg-2">{error.stack}</pre>
         <button className="self-start rounded border border-line px-3 py-1 hover:border-accent" onClick={() => location.reload()}>
           reload

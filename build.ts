@@ -24,7 +24,7 @@ async function build() {
   // every <link href> in src/index.html as a file to bundle.
   cpSync(`${root}/public`, `${root}/dist.tmp`, { recursive: true });
   const html = `${root}/dist.tmp/index.html`;
-  const links = '<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/apple-touch-icon.png">';
+  const links = '<link rel="icon" type="image/png" href="/favicon.png"><link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/apple-touch-icon.png">';
   writeFileSync(html, readFileSync(html, "utf8").replace("</head>", `${links}</head>`));
   // swap in one rename so the server never serves a half-written dist/
   rmSync(`${root}/dist`, { recursive: true, force: true });
