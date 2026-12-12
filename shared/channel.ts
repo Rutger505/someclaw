@@ -15,26 +15,6 @@ export const UNKNOWN_SESSION = "CHANNEL_SESSION_UNKNOWN";
 /** Send error caused by an unknown channel session (refusal text, or a socket close after it, starting with the code). */
 export const sessionUnknown = (error: string) => error.startsWith(UNKNOWN_SESSION);
 
-type Out = { items: string[]; held: string | null; wait?: string | null };
-
-/** Refused message back to the front of the outbox, waiting for the session (not held as failed). */
-export function holdForSession(out: Out | undefined, text: string, error: string): Out {
-  const o = out ?? { items: [], held: null };
-  o.items.unshift(text);
-  o.wait = error;
-  return o;
-}
-
-/** Channel socket opened (session known again): clears the wait. True when the outbox can be sent now. */
-export function releaseWait(out: Out | undefined): boolean {
-  if (!out?.wait) return false;
-  out.wait = null;
-  return out.items.length > 0 && !out.held;
-}
-
-/** Outbox with something to send now: not paused after a failed turn, not waiting for its channel session. */
-export const outboxReady = (out: Out | undefined) => !!out?.items.length && !out.held && !out.wait;
-
 const RECONNECT_BASE_MS = 500;
 const RECONNECT_MAX_MS = 15_000;
 /** Socket refused (CHANNEL_SESSION_*): config or session problem, retrying fast won't fix it. */

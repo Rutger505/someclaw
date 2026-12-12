@@ -2,7 +2,7 @@ import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, Ci
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { previewText, splitAttachments, withAttachments, type Attachment } from "../../shared/attachments";
 import { channelCommand, webCommand } from "../../shared/commands";
-import type { ClientMsg, Conversation, Limits, Outbox, Parked, Resume, Scheduled, TitleRun, TurnModel, Usage } from "../../shared/protocol";
+import type { ClientMsg, Conversation, Limits, Outbox, Parked, Scheduled, TitleRun, TurnModel, Usage } from "../../shared/protocol";
 import { anthropic, holdFor } from "../../shared/limits";
 import { stamp, until, when } from "../lib/time";
 import type { Snapshot } from "../lib/broker";
@@ -20,7 +20,7 @@ import type { IssueState } from "../lib/todos";
 import { issueSummary, withIssue, type IssueRef } from "../../shared/todos";
 import { IssuePanel, IssueView, MessageIssue } from "./Issue";
 
-/** stop: stops the running turn; its outbox (messages after it) goes back into the composer. */
+/** stop: stops the running turn (ZeroClaw pauses its outbox: the messages after it wait). */
 export type ChatHandle = { focus: () => void; rename: () => void; stop: () => void };
 
 type Props = {
@@ -213,14 +213,13 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const plain = !files.length && !issue;
   const command = plain && (channel ? channelCommand(channel, draft) : !!webCommand(draft));
   const queues = !running && !!full && !command;
-  /** Held for the reset already: Enter steers, i.e. joins the last held message (one turn); Ctrl+Enter its own turn. */
-  const joins = queues && !!conv?.resume?.queued?.length;
+  /** Messages in the outbox already: Enter steers, i.e. joins the last one (one turn); Ctrl+Enter its own turn. */
+  const joins = queues && !!(conv?.outbox?.items.length || conv?.scheduled.length);
   const cache = useCacheWarning(items, snap?.id === id ? snap : null, channel);
   const cold = !running && !queues && !command && cache;
   /** Puts held-back text back in the composer (cancel / edit), before what's typed there. */
   const restore = (texts: string[]) => setDraft((d) => [...texts, d].filter((x) => x.trim()).join("\n\n"));
   function stop() {
-    restore(conv?.outbox?.items ?? []);
     send({ type: "abort", id });
   }
   const [scheduling, setScheduling] = useState(false);
@@ -343,7 +342,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             {issue ? (
               <IssueView issue={issue.ref} state={issue} onRemove={onIssueRemove} />
             ) : (
-              snap && !items.length && !conv?.resume?.queued?.length && !conv?.outbox && !conv?.scheduled.length && <Empty />
+              snap && !items.length && !conv?.outbox && !conv?.scheduled.length && <Empty />
             )}
             {items.map((item, i) => (
               <Row
@@ -363,16 +362,15 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             {conv?.outbox && (
               <OutboxList
                 outbox={conv.outbox}
-                channel={channel}
                 running={running}
                 onNow={() => send({ type: "flush", id })}
                 onCancel={() => {
-                  restore(conv.outbox?.items ?? []);
-                  conv.outbox?.items.forEach(() => send({ type: "unqueue", id, list: "outbox", index: 0 }));
+                  restore(conv.outbox?.items.map((q) => q.text) ?? []);
+                  conv.outbox?.items.forEach((q) => send({ type: "unqueue", id, item: q.id }));
                 }}
-                onEdit={(i) => {
-                  restore([conv.outbox!.items[i]!]);
-                  send({ type: "unqueue", id, list: "outbox", index: i });
+                onEdit={(q) => {
+                  restore([q.text]);
+                  send({ type: "unqueue", id, item: q.id });
                   input.current?.focus();
                 }}
               />
@@ -380,31 +378,16 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             {!!conv?.scheduled.length && (
               <ScheduledList
                 list={conv.scheduled}
-                onEdit={(i) => {
-                  restore([conv.scheduled[i]!.text]);
-                  send({ type: "unqueue", id, list: "scheduled", index: i });
+                usage={usage}
+                onNow={(s) => send({ type: "flush", id, item: s.id })}
+                onEdit={(s) => {
+                  restore([s.text]);
+                  send({ type: "unqueue", id, item: s.id });
                   input.current?.focus();
                 }}
               />
             )}
             {parked && <ParkedCard parked={parked} onCancel={stop} />}
-            {conv?.resume && !running && (
-              <Waiting
-                resume={conv.resume}
-                usage={usage}
-                onCancel={() => {
-                  restore(conv.resume?.queued ?? []);
-                  send({ type: "abort", id });
-                  // outbox items wait behind a resume only as resume.queued, so nothing else to restore
-                }}
-                onNow={() => send({ type: "flush", id })}
-                onEdit={(i) => {
-                  restore([conv.resume!.queued![i]!]);
-                  send({ type: "unqueue", id, list: "queued", index: i });
-                  input.current?.focus();
-                }}
-              />
-            )}
             {running && !parked && !asking && items.at(-1)?.kind !== "agent" && <Thinking />}
           </div>
         </div>
@@ -540,7 +523,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                   <button
                     type="button"
                     onClick={stop}
-                    title={conv?.outbox ? "Stop (Alt+S): the messages after this turn go back into the composer" : "Stop (Alt+S)"}
+                    title={conv?.outbox ? "Stop (Alt+S): ZeroClaw pauses the messages after this turn" : "Stop (Alt+S)"}
                     className="grid size-8 place-items-center rounded-full bg-elevated text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-err/15 hover:text-err hover:ring-err/40"
                   >
                     <Square size={12} fill="currentColor" />
@@ -933,64 +916,6 @@ function Banner({ label, text }: { label?: string; text: string }) {
   );
 }
 
-/** Messages held for a rate limit of this conversation's provider: the broker sends them itself at resume.at. */
-function Waiting({ resume, usage, onCancel, onNow, onEdit }: { resume: Resume; usage: Usage | null; onCancel: () => void; onNow: () => void; onEdit: (index: number) => void }) {
-  const queued = resume.queued ?? [];
-  // Full plan window: sending now only works on extra usage, so the button only shows when that's on and says so.
-  // No window full (short limit, reset unknown): a plain retry.
-  // 429 hold (any provider): no plan window to spend extra usage on, a plain retry
-  const window = resume.source === "429" ? undefined : (resume.window ?? /^(\w+) usage at 100%/.exec(resume.reason)?.[1]);
-  const extra = usage?.extra;
-  const money = (n: number) => n.toLocaleString(undefined, { style: "currency", currency: extra?.currency || "EUR" });
-  const now = !window
-    ? { label: "Send now", title: "Send now instead of waiting (ZeroClaw parks the turn if the limit still holds)" }
-    : extra?.available
-      ? {
-          label: `Send now · extra usage`,
-          title: `Runs on extra usage (paid credits past the plan limit): ${money(extra.used)} used this month${extra.limit !== null ? ` of ${money(extra.limit)}` : ", no monthly cap set"}`,
-        }
-      : null;
-  const verb = resume.queuedOnly
-    ? queued.length === 1 ? "Sends it" : `Sends these ${queued.length}, one turn each, from`
-    : queued.length ? "Sends these one turn each, from" : "Sends";
-  return (
-    <div className="flex flex-col gap-2">
-      {queued.map((q, i) => (
-        <HeldBubble key={i} tone="info" label={<><Clock size={12} /> queued · {i === 0 ? `sends ${when(resume.at)}` : "own turn after the one before"}</>} text={q} onEdit={() => onEdit(i)} />
-      ))}
-      <div className="flex items-center gap-2.5 rounded-xl border border-info/25 bg-info/[0.06] px-3.5 py-2.5 text-sm">
-        <Clock size={16} className="shrink-0 text-info" />
-        <div className="min-w-0 flex-1">
-          <p className="font-medium text-fg">
-            {verb} {when(resume.at)}
-            <span className="font-normal text-muted">
-              {" "}
-              · {until(resume.at)}
-            </span>
-          </p>
-          <p className="font-mono text-xs break-words text-fg-2">{resume.reason}</p>
-        </div>
-        {now && (
-          <button
-            onClick={onNow}
-            title={now.title}
-            className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-elevated hover:text-fg"
-          >
-            <Send size={13} /> {now.label}
-          </button>
-        )}
-        <button
-          onClick={onCancel}
-          title="Cancel: queued messages go back into the composer"
-          className="-mr-1 grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg"
-        >
-          <X size={14} />
-        </button>
-      </div>
-    </div>
-  );
-}
-
 /** Running turn parked by ZeroClaw on a provider 429: it resumes the turn itself at resume_at. Cancel = abort. */
 function ParkedCard({ parked, onCancel }: { parked: Parked; onCancel: () => void }) {
   return (
@@ -1067,7 +992,7 @@ function ScheduleMenu({ resets, usageError, onPick, onClose }: { resets: Usage["
 }
 
 /** Held-back bubble (queued, next up, scheduled): dashed, with Edit = back into the composer. */
-function HeldBubble({ label, text, tone, onEdit }: { label: React.ReactNode; text: string; tone: "info" | "muted"; onEdit: () => void }) {
+function HeldBubble({ label, text, tone, onEdit, now }: { label: React.ReactNode; text: string; tone: "info" | "muted"; onEdit: () => void; now?: { label: string; title: string; run: () => void } | null }) {
   return (
     <div className="group ml-auto flex max-w-[85%] flex-col items-end gap-1">
       <span className={`flex items-center gap-1 text-xs ${tone === "info" ? "text-info" : "text-muted"}`}>{label}</span>
@@ -1081,65 +1006,72 @@ function HeldBubble({ label, text, tone, onEdit }: { label: React.ReactNode; tex
       >
         <Pencil size={13} /> Edit
       </button>
-    </div>
-  );
-}
-
-/** Messages that go out one turn each after the running turn (queued at a reset, scheduled). */
-function OutboxList({ outbox, channel, running, onNow, onCancel, onEdit }: { outbox: Outbox; channel: string | null; running: boolean; onNow: () => void; onCancel: () => void; onEdit: (index: number) => void }) {
-  const n = outbox.items.length;
-  const via = channel?.split(".")[0] ?? "channel";
-  return (
-    <div className="flex flex-col gap-2">
-      {outbox.items.map((q, i) => (
-        <HeldBubble key={i} tone="muted" label={<><ListOrdered size={12} /> {i === 0 ? "next" : `#${i + 1}`} · own turn</>} text={q} onEdit={() => onEdit(i)} />
-      ))}
-      {outbox.held ? (
-        <div className="flex items-center gap-2.5 rounded-xl border border-err/25 bg-err/[0.06] px-3.5 py-2.5 text-sm">
-          <CircleAlert size={16} className="shrink-0 text-err" />
-          <div className="min-w-0 flex-1">
-            <p className="font-medium text-fg">Paused: {n === 1 ? "this message waits" : `these ${n} wait`} because the last turn failed</p>
-            <p className="font-mono text-xs break-words text-err/90">{outbox.held}</p>
-          </div>
-          <button onClick={onNow} title="Send the next one now" className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-elevated hover:text-fg">
-            <Send size={13} /> Send next
-          </button>
-          <button onClick={onCancel} title="Cancel: back into the composer" className="-mr-1 grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg">
-            <X size={14} />
-          </button>
-        </div>
-      ) : outbox.wait ? (
-        <div className="flex items-center gap-2.5 rounded-xl border border-line-strong bg-surface px-3.5 py-2.5 text-sm">
-          <Clock size={16} className="shrink-0 text-muted" />
-          <div className="min-w-0 flex-1">
-            <p className="font-medium text-fg">Waiting: {via} conversation unknown to ZeroClaw until a new {via} message arrives</p>
-            <p className="font-mono text-xs break-words text-fg-2">{outbox.wait}</p>
-          </div>
-          <button onClick={onNow} title="Try sending the next one now" className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-elevated hover:text-fg">
-            <Send size={13} /> Retry
-          </button>
-          <button onClick={onCancel} title="Cancel: back into the composer" className="-mr-1 grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg">
-            <X size={14} />
-          </button>
-        </div>
-      ) : running ? null : (
-        <p className="ml-auto text-xs text-faint">Sending…</p>
+      {now && (
+        <button
+          onClick={now.run}
+          title={now.title}
+          className="flex h-6 items-center gap-1.5 rounded-md px-1.5 text-xs text-muted opacity-0 transition-colors group-hover:opacity-100 hover:bg-elevated hover:text-fg pointer-coarse:opacity-100"
+        >
+          <Send size={13} /> {now.label}
+        </button>
       )}
     </div>
   );
 }
 
-/** Messages the broker sends at a usage window's reset. */
-function ScheduledList({ list, onEdit }: { list: Scheduled[]; onEdit: (index: number) => void }) {
+/** ZeroClaw's outbox items without a time: it sends them one turn each once the conversation is free (and its provider
+ * isn't rate limited). held: paused after a failed/stopped turn, Resume sends on. */
+function OutboxList({ outbox, running, onNow, onCancel, onEdit }: { outbox: Outbox; running: boolean; onNow: () => void; onCancel: () => void; onEdit: (item: Outbox["items"][number]) => void }) {
+  const n = outbox.items.length;
   return (
     <div className="flex flex-col gap-2">
-      {list.map((s, i) => (
+      {outbox.items.map((q, i) => (
+        <HeldBubble key={q.id} tone="muted" label={<><ListOrdered size={12} /> {i === 0 ? "next" : `#${i + 1}`} · own turn{q.source === "steer" ? " · late steer" : ""}</>} text={q.text} onEdit={() => onEdit(q)} />
+      ))}
+      {outbox.held ? (
+        <div className="flex items-center gap-2.5 rounded-xl border border-err/25 bg-err/[0.06] px-3.5 py-2.5 text-sm">
+          <CircleAlert size={16} className="shrink-0 text-err" />
+          <div className="min-w-0 flex-1">
+            <p className="font-medium text-fg">Paused: {n === 0 ? "new messages wait" : n === 1 ? "this message waits" : `these ${n} wait`} (last turn failed or was stopped)</p>
+            <p className="font-mono text-xs break-words text-err/90">{outbox.held}</p>
+          </div>
+          <button onClick={onNow} title="Resume: ZeroClaw sends the next one" className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-elevated hover:text-fg">
+            <Send size={13} /> Resume
+          </button>
+          {n > 0 && (
+            <button onClick={onCancel} title="Cancel: back into the composer" className="-mr-1 grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg">
+              <X size={14} />
+            </button>
+          )}
+        </div>
+      ) : running ? null : (
+        <p className="ml-auto text-xs text-faint">ZeroClaw sends {n === 1 ? "it" : "them"} when free (and the provider isn't rate limited)</p>
+      )}
+    </div>
+  );
+}
+
+/** ZeroClaw's outbox items with a time: scheduled for a usage window's reset, or typed while that window was full.
+ * Now: send when free (a full window: only on extra usage). */
+function ScheduledList({ list, usage, onNow, onEdit }: { list: Scheduled[]; usage: Usage | null; onNow: (s: Scheduled) => void; onEdit: (s: Scheduled) => void }) {
+  const extra = usage?.extra;
+  const money = (n: number) => n.toLocaleString(undefined, { style: "currency", currency: extra?.currency || "EUR" });
+  const full = (usage?.windows ?? []).some((w) => w.percent >= 100);
+  const now = !full
+    ? { label: "Now", title: "Send when the conversation is free instead of at this time" }
+    : extra?.available
+      ? { label: "Now · extra usage", title: `Runs on extra usage (paid credits past the plan limit): ${money(extra.used)} used this month${extra.limit !== null ? ` of ${money(extra.limit)}` : ", no monthly cap set"}` }
+      : null;
+  return (
+    <div className="flex flex-col gap-2">
+      {list.map((s) => (
         <HeldBubble
-          key={`${s.at}-${i}`}
+          key={s.id}
           tone="info"
-          label={<span title={new Date(s.at).toLocaleString()} className="flex items-center gap-1"><CalendarClock size={12} /> {s.label} reset · {when(s.at)} · {until(s.at)}</span>}
+          label={<span title={new Date(s.at).toLocaleString()} className="flex items-center gap-1"><CalendarClock size={12} /> {s.label ? `${s.label} reset` : "scheduled"} · {when(s.at)} · {until(s.at)}</span>}
           text={s.text}
-          onEdit={() => onEdit(i)}
+          onEdit={() => onEdit(s)}
+          now={now && { ...now, run: () => onNow(s) }}
         />
       ))}
     </div>

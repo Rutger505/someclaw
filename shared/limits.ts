@@ -1,5 +1,4 @@
-import type { GatewayEvent, Parked, ProviderLimit, Resume, UsageWindow } from "./protocol";
-import { joinMessages } from "./attachments";
+import type { GatewayEvent, Parked, ProviderLimit, UsageWindow } from "./protocol";
 
 // Per-provider rate limits (zeroclaw-patches 0020). ZeroClaw parks a turn that hits a 429 and resumes it itself; limits
 // are per provider ref "<family>.<alias>". Anthropic plan windows (Claude Code's usage endpoint) only hold
@@ -59,26 +58,4 @@ export function parseLimits(body: unknown): ProviderLimit[] {
       ? [{ provider: p.provider, resume_at: p.resume_at, ...(typeof p.window === "string" && p.window && { window: p.window }) }]
       : [],
   );
-}
-
-/** Older someclaw resumed rate-limited turns itself (state.resume without queuedOnly); ZeroClaw does that now. Those
- * entries go (with their queued messages back into the outbox), queued/scheduled waits stay. Mutates `resume`. */
-export function dropTurnResumes(resume: Record<string, Resume>): { id: string; queued: string[] }[] {
-  const dropped: { id: string; queued: string[] }[] = [];
-  for (const [id, r] of Object.entries(resume)) {
-    if (r?.queuedOnly) continue;
-    dropped.push({ id, queued: [...(r?.queued ?? [])] });
-    delete resume[id];
-  }
-  return dropped;
-}
-
-/** Enter at a rate-limit hold steers: `text` goes into the last message held for the reset (one turn with it). Index
- * joined into, or null when nothing is held (then it's queued as its own message). Mutates `resume`. */
-export function joinHeld(resume: Resume | undefined, text: string): number | null {
-  const q = resume?.queued;
-  if (!q?.length) return null;
-  const i = q.length - 1;
-  q[i] = joinMessages(q[i]!, text);
-  return i;
 }

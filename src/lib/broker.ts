@@ -191,7 +191,8 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
 
   // Page-load cache: show the last list + snapshot right away, the broker's fresh ones replace them.
   useEffect(() => {
-    cacheGet<Conversation[]>("list").then((l) => l && setList((x) => x ?? l));
+    // "list2": outbox items became objects (ZeroClaw's outbox); lists cached before would break rendering
+    cacheGet<Conversation[]>("list2").then((l) => l && setList((x) => x ?? l));
   }, []);
   useEffect(() => {
     setSnap(null);
@@ -245,7 +246,7 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
   const flush = useCallback(() => {
     const { list, snap } = dirty.current;
     dirty.current = {};
-    return Promise.all([list && cachePut("list", list), snap && cachePut(`snap:${snap.id}`, snap)]);
+    return Promise.all([list && cachePut("list2", list), snap && cachePut(`snap:${snap.id}`, snap)]);
   }, []);
   useEffect(() => {
     if (list) dirty.current.list = list;

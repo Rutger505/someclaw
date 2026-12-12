@@ -5,7 +5,7 @@ import { groups } from "./groups";
 
 const conv = (id: string, over: Partial<Conversation> = {}): Conversation => ({
   id, name: id, channel: null, created_at: "", last_activity: "", message_count: 1, status: "idle", error: null, preview: null, issue: null,
-  archived: true, unread: false, titleError: null, titleRuns: [], resume: null, outbox: null, scheduled: [], ...over,
+  archived: true, unread: false, titleError: null, titleRuns: [], outbox: null, scheduled: [], ...over,
 });
 
 test("groups: archived with activity surface above Archived, idle + read stay in it", () => {
@@ -13,7 +13,6 @@ test("groups: archived with activity surface above Archived, idle + read stay in
     conv("a", { archived: false }),
     conv("busy", { status: "running" }),
     conv("err", { status: "error" }),
-    conv("wait", { status: "waiting" }),
     conv("queued", { outbox: {} as Conversation["outbox"] }),
     conv("sched", { scheduled: [{}] as Conversation["scheduled"] }),
     conv("unread", { unread: true, channel: "whatsapp.default" }),
@@ -21,7 +20,7 @@ test("groups: archived with activity surface above Archived, idle + read stay in
   ];
   const g = groups(list);
   expect(g.active.map((c) => c.id)).toEqual(["a"]);
-  expect(g.surfaced.map((c) => c.id)).toEqual(["busy", "err", "wait", "queued", "sched", "unread"]);
+  expect(g.surfaced.map((c) => c.id)).toEqual(["busy", "err", "queued", "sched", "unread"]);
   expect(g.archived.map((c) => c.id)).toEqual(["quiet"]);
   expect(groups(null)).toEqual({ active: [], issues: [], threads: [], surfaced: [], archived: [], numbered: [] });
 });
