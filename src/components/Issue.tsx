@@ -1,6 +1,6 @@
 // GitHub-like issue page (title, state, timeline of body + comments, labels/assignees column) for the new-conversation
 // slot, the user message a conversation started with and a conversation's issue panel (Ctrl+Shift+1). Body and comments render with the assistant's Markdown.
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CircleCheck, CircleDot, CircleSlash, ExternalLink, Loader, RotateCcw, X } from "lucide-react";
 import type { IssueDetail, IssueMark, IssueRef, TodoLabel } from "../../shared/todos";
 import { ago, when } from "../lib/time";
@@ -96,17 +96,18 @@ const ACTION = "flex h-8 items-center gap-1.5 rounded-md border border-line-stro
 /** Close (completed / not planned) or reopen, under the timeline like GitHub; gh's error as is when it fails. */
 function StateActions({ issue, open, retry }: { issue: IssueRef; open: boolean; retry: () => void }) {
   const { busy, error, change } = useIssueState(issue, retry);
+  const [clicked, setClicked] = useState<"completed" | "not planned">();
   const spin = <Loader size={15} className="animate-spin" />;
   return (
     <li className="flex flex-col items-end gap-2 @md:pl-11">
       <div className="flex flex-wrap justify-end gap-2">
         {open ? (
           <>
-            <button type="button" onClick={() => change("closed", "not planned")} disabled={!!busy} title="gh issue close --reason 'not planned'" className={ACTION}>
-              {busy ? spin : <CircleSlash size={15} />} Close as not planned
+            <button type="button" onClick={() => { setClicked("not planned"); change("closed", "not planned"); }} disabled={!!busy} title="gh issue close --reason 'not planned'" className={ACTION}>
+              {busy && clicked === "not planned" ? spin : <CircleSlash size={15} />} Close as not planned
             </button>
-            <button type="button" onClick={() => change("closed", "completed")} disabled={!!busy} title="gh issue close --reason completed" className={ACTION}>
-              {busy ? spin : <CircleCheck size={15} className="text-done" />} Close issue
+            <button type="button" onClick={() => { setClicked("completed"); change("closed", "completed"); }} disabled={!!busy} title="gh issue close --reason completed" className={ACTION}>
+              {busy && clicked === "completed" ? spin : <CircleCheck size={15} className="text-done" />} Close issue
             </button>
           </>
         ) : (
