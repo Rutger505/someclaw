@@ -1,7 +1,7 @@
 // someclaw's own state (the gateway has no archive/tool history). JSON files in SOMECLAW_STATE_DIR, written atomically.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { IssueRef } from "../shared/todos";
-import type { Draft, ForkRef, Outbox, Resume, Scheduled, TitleRun, ToolLog, TurnModel } from "../shared/protocol";
+import type { Draft, ForkRef, LegacyOutbox, LegacyScheduled, Resume, TitleRun, ToolLog, TurnModel } from "../shared/protocol";
 
 const DIR = process.env.SOMECLAW_STATE_DIR ?? `${process.env.HOME}/.local/state/someclaw`;
 mkdirSync(`${DIR}/tools`, { recursive: true, mode: 0o700 });
@@ -36,9 +36,11 @@ export type State = {
   previews: Record<string, string>; // first message of conversations started here
   /** Issue a conversation was started from (its first message's <issue> block); null: checked, none. */
   issues: Record<string, IssueRef | null>;
-  resume: Record<string, Resume>; // messages held while the conversation's provider is rate limited
-  outbox: Record<string, Outbox>; // messages sent one turn each after the running one
-  scheduled: Record<string, Scheduled[]>; // messages sent at a usage window's reset, oldest first
+  // Legacy: someclaw's own holds / outbox / scheduled sends before ZeroClaw's outbox (zeroclaw-patches 0024). Only
+  // read to migrate them there (server/outbox.ts migrateLegacy); left here only while the gateway can't take them.
+  resume: Record<string, Resume>;
+  outbox: Record<string, LegacyOutbox>;
+  scheduled: Record<string, LegacyScheduled[]>;
   /** Session created_at at first sighting. Channel session ids are fixed per contact and come back after a delete:
    * a changed created_at means a new conversation, so its archive/title/preview state is dropped. */
   created: Record<string, string>;

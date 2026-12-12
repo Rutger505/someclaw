@@ -18,18 +18,17 @@ const inApp = (fn: () => void) => (e: React.MouseEvent) => {
 
 export const convTitle = (c: Conversation) => c.name ?? c.preview ?? (c.channel ? c.channel : "New conversation");
 
-/** Status as distinct shapes, not just colors: working = spinner, rate-limited = clock (+ queued count), failed = alert,
- * new reply = solid dot, messages after this turn = numbered list, scheduled = calendar clock. `compact` (chat header):
+/** Status as distinct shapes, not just colors: working = spinner, parked = clock, failed = alert, new reply = solid
+ * dot, messages after this turn = numbered list (red: outbox paused), scheduled = calendar clock. `compact` (chat header):
  * no times next to the clocks. */
-export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "status" | "unread" | "resume" | "parked" | "error" | "outbox" | "scheduled">; compact?: boolean }) {
-  const queued = c.resume?.queued?.length ?? 0;
+export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "status" | "unread" | "parked" | "error" | "outbox" | "scheduled">; compact?: boolean }) {
   const out = c.outbox?.items.length ?? 0;
   const next = c.scheduled[0];
   return (
     <span className="flex shrink-0 items-center gap-1.5">
-      {out > 0 && (
+      {c.outbox && (
         <span
-          title={c.outbox!.held ? `${out} message(s) paused, last turn failed: ${c.outbox!.held}` : c.outbox!.wait ? `${out} message(s) waiting for the channel session: ${c.outbox!.wait}` : `${out} more message(s), one turn each after this one`}
+          title={c.outbox.held ? `outbox paused (${out} message(s)): ${c.outbox.held}` : `${out} more message(s), one turn each after this one`}
           className={`flex items-center gap-0.5 rounded px-1 font-mono text-[10px] leading-4 ${c.outbox!.held ? "bg-err/10 text-err" : "bg-elevated text-fg-2"}`}
         >
           <ListOrdered size={11} />
@@ -38,7 +37,7 @@ export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "stat
       )}
       {next && (
         <span
-          title={c.scheduled.map((s) => `scheduled for the ${s.label.toLowerCase()} reset, ${when(s.at)} (${until(s.at)})`).join("\n")}
+          title={c.scheduled.map((s) => `${s.label ? `scheduled for the ${s.label.toLowerCase()} reset` : "scheduled"}, ${when(s.at)} (${until(s.at)})`).join("\n")}
           className="flex items-center gap-1 rounded bg-elevated px-1 font-mono text-[10px] leading-4 text-muted"
         >
           <CalendarClock size={11} />
@@ -58,16 +57,6 @@ export function StatusIcon({ c, compact = false }: { c: Pick<Conversation, "stat
       {c.status === "running" && !c.parked && (
         <span title="rocky is working">
           <Loader size={13} className="animate-spin text-warn" />
-        </span>
-      )}
-      {c.status === "waiting" && c.resume && (
-        <span
-          title={`${queued ? `${queued} message${queued === 1 ? "" : "s"} queued` : "rate limited"}, ${c.resume.queuedOnly || queued ? "sends" : "resumes"} ${when(c.resume.at)} (${until(c.resume.at)})\n${c.resume.reason}`}
-          className="flex items-center gap-1 rounded bg-info/10 px-1 font-mono text-[10px] leading-4 text-info"
-        >
-          <Clock size={11} />
-          {!compact && when(c.resume.at)}
-          {queued > 0 && <span className="rounded-sm bg-info/25 px-0.5 text-fg">{queued}</span>}
         </span>
       )}
       {c.status === "error" && (

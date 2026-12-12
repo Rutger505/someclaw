@@ -12,10 +12,10 @@ import type { IssueRef } from "./todos";
  * its own turn starts. */
 export type GatewayEvent = { type: string; [k: string]: unknown };
 
-/** waiting = messages held for a rate limit (`resume`), sent at `resume.at`. A turn ZeroClaw parked on a 429 stays
- * "running" (with `parked`): ZeroClaw resumes it itself. */
-export type ConvStatus = "idle" | "running" | "error" | "waiting";
+/** A turn ZeroClaw parked on a 429 stays "running" (with `parked`): ZeroClaw resumes it itself. */
+export type ConvStatus = "idle" | "running" | "error";
 
+/** Legacy (persisted by older someclaw, only read to migrate into ZeroClaw's outbox): messages held for a rate limit. */
 export type Resume = {
   at: string;
   /** What `at` is based on: usage window that is full (e.g. seven_day), or why the fixed interval is used. */
@@ -53,14 +53,22 @@ export type Parked = {
 export type ProviderLimit = { provider: string; resume_at: string; window?: string };
 export type Limits = { providers: ProviderLimit[]; error: string | null };
 
-/** Message the broker sends itself at `at` (reset of usage window `window` + margin), via the outbox. */
-export type Scheduled = { text: string; at: string; window: string; label: string };
+/** Item of ZeroClaw's session outbox (zeroclaw-patches 0024): ZeroClaw sends it as its own turn when the session is
+ * free and its provider isn't rate limited (one turn per message, never joined). source steer: a steer that came after
+ * the turn's last step. */
+export type OutboxItem = { id: string; text: string; source: string };
 
-/** Messages that go out one turn each, after the running turn (a turn's tool calls stay in its context until it ends:
- * several tasks in one message cost far more than one by one). held: a turn of the chain failed, waiting for the user.
- * wait: channel session unknown to ZeroClaw (CHANNEL_SESSION_UNKNOWN, e.g. after /new): no failure, sent once the
- * channel socket opens again (next inbound channel message recreates the session). */
-export type Outbox = { items: string[]; held: string | null; wait?: string | null };
+/** Outbox items sent at a time (`send_at`): scheduled for a usage window's reset (label: that window, when `at`
+ * matches its reset + margin), also messages typed at a full window. */
+export type Scheduled = OutboxItem & { at: string; label: string | null };
+
+/** Outbox items without a time, in ZeroClaw's dispatch order. held: ZeroClaw paused the outbox (a turn of it failed
+ * or was stopped): nothing goes out until resumed (flush). */
+export type Outbox = { items: OutboxItem[]; held: string | null };
+
+/** Legacy shapes persisted by older someclaw (state.outbox / state.scheduled), only read to migrate them. */
+export type LegacyOutbox = { items: string[]; held: string | null; wait?: string | null };
+export type LegacyScheduled = { text: string; at: string; window: string; label: string };
 
 /** Anthropic plan usage (Claude Code's /usage endpoint, same account as ZeroClaw). */
 export type UsageWindow = { key: string; label: string; percent: number; resets_at: string | null };
@@ -108,10 +116,9 @@ export type Conversation = {
   titleError: string | null;
   /** Auto-title runs (titler agent) that named this conversation, oldest first; channel threads get one per retitle. */
   titleRuns: TitleRun[];
-  /** Set while status is "waiting". */
-  resume: Resume | null;
   /** Running turn parked by ZeroClaw on a 429 (status stays "running"). Absent in cached lists of older versions. */
   parked?: Parked | null;
+  /** ZeroClaw's outbox of this session, split: items without a time, items with one (oldest first). */
   outbox: Outbox | null;
   scheduled: Scheduled[];
 };
@@ -168,24 +175,24 @@ export type Draft = { text: string; files: Attachment[] };
 export type ClientMsg =
   | { type: "subscribe"; id: string | null }
   /** Idle: starts a turn. Running: steers, i.e. goes into the running turn right away (the gateway folds it in);
-   * answers rocky's open ask_user question instead when there is one. Rate-limit hold: joined into the last held
-   * message (one turn after the reset), held as its own when none is. */
+   * answers rocky's open ask_user question instead when there is one. Rate-limit hold: joined into the last outbox
+   * item (one turn), its own outbox item when there is none. */
   | ({ type: "send"; id: string; text: string } & Delivered)
-  /** Running: goes out after this turn, as its own turn (outbox). Idle: same as send, but at a rate-limit hold always
-   * its own held message (never joined). */
+  /** Running: goes out after this turn, as its own turn (ZeroClaw's outbox). Idle: same as send, but at a rate-limit
+   * hold always its own outbox item (never joined). */
   | ({ type: "enqueue"; id: string; text: string } & Delivered)
   /** Answer the running turn's ask_user question (gateway ask_user frame, zeroclaw-patches 0003). */
   | { type: "answer"; id: string; request_id: string; answer: string }
-  /** Waiting (rate-limited): send the queued messages now instead of at the reset. Outbox held after a failed turn:
-   * send its next message. */
-  | { type: "flush"; id: string }
+  /** item: send that scheduled outbox item when the session is free instead of at its time. No item: resume the
+   * outbox ZeroClaw paused after a failed/stopped turn. */
+  | { type: "flush"; id: string; item?: string }
   /** Send `text` at the next reset of usage window `window` (five_hour, seven_day), even with usage left. */
   | ({ type: "schedule"; id: string; text: string; window: string } & Delivered)
-  /** Drop held-back message `index` (the UI puts it back in the composer). */
-  | { type: "unqueue"; id: string; list: "queued" | "outbox" | "scheduled"; index: number }
+  /** Drop outbox item `item` (the UI puts it back in the composer). */
+  | { type: "unqueue"; id: string; item: string }
   /** Full-text search in user messages and rocky's replies (not tool calls). seq: echoed back, newest wins. */
   | { type: "search"; q: string; seq: number }
-  /** Running (also parked on a 429): stops the turn, drops the outbox. Waiting: drops the queued messages. */
+  /** Running (also parked on a 429): stops the turn; ZeroClaw pauses the outbox. */
   | { type: "abort"; id: string }
   | { type: "archive"; id: string; archived: boolean }
   | { type: "rename"; id: string; name: string }

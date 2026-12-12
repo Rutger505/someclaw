@@ -1,19 +1,20 @@
 // Broker: owns one gateway /ws/chat socket per active conversation, so turns and status survive tab switches,
 // reloads and closed browsers. Browsers talk to it over /someclaw/ws (shared/protocol.ts).
 import type { ServerWebSocket, WebSocketHandler } from "bun";
-import { AGENT, api, chatSocket, GatewayError, gatewayDown, tokenValid, truncateSession, type GatewaySession } from "./gateway";
+import { AGENT, api, chatSocket, GATEWAY, GatewayError, gatewayDown, tokenValid, truncateSession, type GatewaySession } from "./gateway";
 import { appendTools, appendTurn, readTools, readTurns, save, state, truncateTools, truncateTurns } from "./state";
 import { generateTitle, TITLE_PREFIX } from "./title";
 import { onUsage, pollUsage, startUsagePoller, usage } from "./usage";
-import { anthropic, dropTurnResumes, holdFor, joinHeld, parseLimits, parseParked } from "../shared/limits";
+import { anthropic, holdFor, parseLimits, parseParked, type Hold } from "../shared/limits";
+import { migrateLegacy, outboxBusy, outboxClient, OutboxError, RESUME_MARGIN_MS, routeMissing, toUi, unixSecs, type GwOutbox } from "./outbox";
 import { search } from "./search";
-import { previewText } from "../shared/attachments";
+import { joinMessages, previewText } from "../shared/attachments";
 import { issueSummary, messageIssue } from "../shared/todos";
 import { keepSubagentEvent } from "../shared/subagent";
 import { doneUsage, errorText, grownIdle, rateLimited } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
 import { channelCommand } from "../shared/commands";
-import { applySteer, carriedSteers, holdForSession, inRecentHistory, keptChannels, missingAfterReplay, OPEN_REFUSALS, outboxReady, reconnectDelay, refusalText, releaseWait, SEND_REFUSALS, sessionUnknown, shown } from "../shared/channel";
+import { applySteer, carriedSteers, inRecentHistory, keptChannels, missingAfterReplay, OPEN_REFUSALS, reconnectDelay, refusalText, SEND_REFUSALS, sessionUnknown, shown } from "../shared/channel";
 import {
   parseCron,
   parseCronJob,
@@ -30,8 +31,8 @@ import {
   type HistoryMessage,
   type Limits,
   type Parked,
+  type OutboxItem,
   type ProviderLimit,
-  type Resume,
   type ServerMsg,
 } from "../shared/protocol";
 
@@ -82,9 +83,10 @@ type Conv = {
    * Gateway sessions only: channel steers are keyed by message_id in `turn` (channelSteer). */
   steers: string[];
   queuedCount: number;
-  /** Steers ZeroClaw runs as the next turns, in order: followed after this turn instead of going idle. */
-  queuedNext: string[];
-  /** Frames of the next (queued) turn that arrived while this one was finishing. */
+  /** Outbox items whose turn ZeroClaw started (outbox_sent) while this one was finishing: followed after it, in order
+   * (prompt, null = unknown). */
+  outboxNext: (string | null)[];
+  /** Channel: frames of the next turn that arrived while this one was finishing. */
   early: GatewayEvent[];
   /** Server-side queued turn: not listed as running yet until this time (waits for the session). */
   expectUntil?: number;
@@ -144,7 +146,7 @@ const viewed = (id: string) => [...clients].some((ws) => ws.data.sub === id);
 
 function conv(id: string): Conv {
   let c = convs.get(id);
-  if (!c) convs.set(id, (c = { id, status: "idle", error: null, turn: [], tools: [], titleError: null, steers: [], queuedCount: 0, queuedNext: [], early: [], waiters: [] }));
+  if (!c) convs.set(id, (c = { id, status: "idle", error: null, turn: [], tools: [], titleError: null, steers: [], queuedCount: 0, outboxNext: [], early: [], waiters: [] }));
   return c;
 }
 
@@ -152,9 +154,7 @@ function conv(id: string): Conv {
 
 function toConversation(id: string, s: GatewaySession | undefined): Conversation {
   const c = convs.get(id);
-  const resume = state.resume[id] ?? null;
-  const status: ConvStatus =
-    c?.status === "running" || runningElsewhere.has(id) ? "running" : resume ? "waiting" : (c?.status ?? "idle");
+  const status: ConvStatus = c?.status === "running" || runningElsewhere.has(id) ? "running" : (c?.status ?? "idle");
   const now = new Date().toISOString();
   return {
     id,
@@ -171,18 +171,17 @@ function toConversation(id: string, s: GatewaySession | undefined): Conversation
     unread: !!s && status !== "running" && s.last_activity > (state.seen[id] ?? "") && !viewed(id),
     titleError: c?.titleError ?? null,
     titleRuns: state.titleRuns[id] ?? [],
-    resume: status === "waiting" ? resume : null,
     parked: (c?.status === "running" && c.parked) || null,
-    outbox: state.outbox[id] ?? null,
-    scheduled: state.scheduled[id] ?? [],
+    ...outboxOf(id),
   };
 }
 
 function conversations(): Conversation[] {
-  const list = sessions.map((s) => toConversation(s.session_id, s)).filter((c) => c.message_count || c.status !== "idle");
+  const list = sessions.map((s) => toConversation(s.session_id, s)).filter((c) => c.message_count || c.status !== "idle" || c.outbox || c.scheduled.length);
   // Started here but not listed by the gateway yet (or only queued so far).
   const ids = new Set([
     ...[...convs.values()].filter((c) => c.status !== "idle").map((c) => c.id),
+    ...[...outboxes.keys()],
     ...Object.keys(state.resume),
     ...Object.keys(state.outbox),
     ...Object.keys(state.scheduled),
@@ -238,6 +237,7 @@ function refresh() {
         console.debug(`broker: ${id}: history grew outside a turn here, pushing a fresh snapshot`);
         void pushSnapshot(id).catch((e) => console.error(`broker: snapshot ${id}:`, msg(e)));
       }
+      await refreshOutboxes();
       backfillFirst();
       backfillTitles();
       listError = null;
@@ -275,12 +275,6 @@ function forgetIfRecreated(s: GatewaySession) {
     titleFailedAt.delete(id);
     const c = convs.get(id);
     if (c) c.titleError = null;
-    if (c?.reconnectTimer && state.outbox[id]?.wait) {
-      // waiting for this session: watchChannels() reopens the socket now instead of at the slow refusal retry
-      console.debug(`broker: ${id}: recreated while its outbox waits for it, reopening the channel socket now`);
-      clearTimeout(c.reconnectTimer);
-      c.reconnectTimer = undefined;
-    }
   }
   state.created[id] = s.created_at;
   save();
@@ -472,6 +466,9 @@ function closeWhenIdle(c: Conv) {
 }
 
 function onEvent(c: Conv, m: GatewayEvent) {
+  // ZeroClaw's outbox (zeroclaw-patches 0024): not part of a turn or its replay
+  if (m.type === "outbox") return onOutbox(c, m);
+  if (m.type === "outbox_sent") return onOutboxSent(c, m);
   // Reply to `attach`, or to a message for a turn this socket doesn't own (ZeroClaw steers it and follows it like attach).
   if (m.type === "attached") return onAttached(c, m);
   // older gateway: "Unsupported message type"
@@ -487,11 +484,7 @@ function onFrame(c: Conv, m: GatewayEvent) {
   if (m.type === "cron_result") return;
   if (m.type === "session_appended") return appended(c.id, m);
   if (m.type === "rate_limit_wait") return parkedFrame(c, m);
-  if (c.status !== "running" || c.finishing) {
-    // queued steer's turn starting on this socket while the last one finishes: replayed once it's set up
-    if (c.queuedNext.length) return void c.early.push(m);
-    return console.warn(`broker: ${m.type} for idle ${c.id}, dropped`);
-  }
+  if (c.status !== "running" || c.finishing) return console.warn(`broker: ${m.type} for idle ${c.id}, dropped`);
   if (c.resumePending) {
     c.resumePending = false;
     console.log(`broker: ${c.id}: resumed turn started`);
@@ -537,8 +530,8 @@ function onFrame(c: Conv, m: GatewayEvent) {
 /** Gateway errors about one client frame mid-turn: the turn keeps running. */
 const NON_FATAL = new Set(["ASK_USER_NOT_PENDING", "INVALID_ASK_USER_RESPONSE", "STEERING_QUEUE_FULL", "ATTACHED_READ_ONLY", "EMPTY_CONTENT", "INVALID_JSON"]);
 
-/** ZeroClaw took a steer as the next turn (the running one is past its last drain): it runs it itself, on this socket
- * after `done` if it started the turn, else server-side. Never sent again from here. */
+/** ZeroClaw took a steer as the next turn (the running one is past its last drain): it goes into its outbox (source
+ * steer, zeroclaw-patches 0024) and runs as its own turn after this one (outbox_sent). Never sent again from here. */
 function steerQueued(c: Conv) {
   c.queuedCount++;
   const queued = queuedSteers(c.steers, c.queuedCount);
@@ -574,9 +567,6 @@ async function answer(c: Conv, requestId: string, text: string) {
 async function finish(c: Conv, status: ConvStatus, error: string | null = null, aborted = false) {
   if (c.status !== "running" || c.finishing) return;
   c.finishing = true;
-  // Queued steers run without this socket when it only followed the turn (or is gone).
-  const follower = !!c.attached || !c.up;
-  c.queuedNext.push(...queuedSteers(c.steers, c.queuedCount));
   // channel: steers ZeroClaw runs as the next channel turn stay shown until it starts (no queuedNext: the socket follows it)
   let carry = c.channel ? carriedSteers(c.turn) : [];
   c.restore = [];
@@ -638,8 +628,8 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   if (failed) carry = [];
   else if (h) carry = carry.filter((e) => !inRecentHistory(h, String(e.content ?? "")));
   // right away: a message sent now must not start a turn of its own while ZeroClaw runs the queued one
-  const queued = c.queuedNext.length > 0 || carry.length > 0;
-  if (c.queuedNext.length) startQueued(c, follower);
+  const queued = c.outboxNext.length > 0 || carry.length > 0;
+  if (c.outboxNext.length) startOutboxTurn(c, c.outboxNext.shift()!, "started while the last turn finished here");
   else if (carry.length) {
     console.log(`broker: ${c.id}: ${carry.length} steer(s) queued as the next channel turn, waiting for it`);
     begin(c, null);
@@ -653,14 +643,8 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   // Fallback (title on send failed): web chats from the user message even when the turn failed; channels only after a reply.
   if (h && (!failed || !channelOf(c.id))) autoTitle(c, h);
   if (queued) return;
+  // ZeroClaw sends the outbox's next item itself (outbox_sent), or pauses it after a failed/stopped turn
   closeWhenIdle(c);
-  // Next held-back message. Failed: the outbox waits for the user (a rate limit moves it into the wait instead).
-  if (!failed) kick(c.id);
-  else if (status === "error" && state.outbox[c.id]) {
-    state.outbox[c.id]!.held = error ?? "turn failed";
-    save();
-    broadcastList();
-  }
 }
 
 /** Running-turn state for a new turn: prompt shown (the gateway stores it only at turn end) and kept in state.inflight.
@@ -691,21 +675,8 @@ function begin(c: Conv, text: string | null, extra: { next_turn?: true } = {}) {
   broadcastList();
 }
 
-/** Idle conversation: `text` as a new turn. Channel conversations: into the channel's queue (channelSend); refused
- * there, it goes back to the front of the outbox, held with the error. */
+/** Idle gateway conversation: `text` as a new turn (channel conversations: channelSend). */
 async function startTurn(c: Conv, text: string) {
-  if (channelOf(c.id)) {
-    const fail = (error: string) => {
-      if (sessionUnknown(error)) return void waitForSession(c, text, error);
-      const out = (state.outbox[c.id] ??= { items: [], held: null });
-      out.items.unshift(text);
-      out.held = error;
-      c.error = error;
-      save();
-      broadcastList();
-    };
-    return void (await channelSend(c, text, fail));
-  }
   begin(c, text);
   try {
     const up = await upstream(c);
@@ -716,43 +687,6 @@ async function startTurn(c: Conv, text: string) {
     record(c, { type: "error", message: msg(e) });
     finish(c, "error", msg(e));
   }
-}
-
-/** Message refused with CHANNEL_SESSION_UNKNOWN (session row deleted, e.g. /new on WhatsApp): no failed turn. Back to
- * the front of the outbox, waiting; the next channel socket open (session_start) releases it (releaseSession). */
-function waitForSession(c: Conv, text: string, error: string): string {
-  state.outbox[c.id] = holdForSession(state.outbox[c.id], text, error);
-  if (c.error === c.openError) c.error = null;
-  save();
-  console.log(`broker: ${c.id}: message held, ${c.channel ?? "channel"} conversation unknown to ZeroClaw (${error}); ${state.outbox[c.id]!.items.length} in outbox, sent once the session exists again`);
-  broadcastList();
-  return `waiting: ${c.channel ?? "channel"} conversation unknown to ZeroClaw until a new message arrives there`;
-}
-
-/** Channel socket open = session known again: a waiting outbox goes out (one turn per message, via kick). */
-function releaseSession(c: Conv) {
-  const out = state.outbox[c.id];
-  if (!out?.wait) return;
-  const n = out.items.length;
-  const ready = releaseWait(out);
-  save();
-  console.log(`broker: ${c.id}: ${c.channel ?? "channel"} session exists again, released ${n} waiting message(s)${ready ? "" : " (outbox still paused)"}`);
-  kick(c.id);
-}
-
-/** Next steer ZeroClaw queued as its own turn (steerQueued): followed like any turn, nothing sent. Owner socket: its
- * frames follow `done` on it. Else ZeroClaw runs it server-side once the session is free: found via recover(). */
-function startQueued(c: Conv, follower: boolean) {
-  const text = c.queuedNext.shift()!;
-  console.log(`broker: ${c.id}: following queued steer as the next turn (${follower ? "server-side" : "on this socket"}, ${c.queuedNext.length} more queued)`);
-  begin(c, text, { next_turn: true });
-  const early = c.early;
-  c.early = [];
-  if (follower) {
-    c.expectUntil = Date.now() + QUEUED_START_MS;
-    c.recovering = true;
-    void recover(c);
-  } else for (const m of early) onEvent(c, m);
 }
 
 // ---------- channel conversations (zeroclaw-patches 0016) ----------
@@ -774,8 +708,8 @@ const channelOf = (id: string) => convs.get(id)?.channel ?? session(id)?.channel
 function watchChannels() {
   if (!state.token) return;
   const keep = new Set(keptChannels(sessions, new Set([...clients].map((ws) => ws.data.sub).filter((s): s is string => !!s)), Date.now()));
-  // outbox waiting for its session: listed again (recreated by an inbound message) = open the socket, session_start releases
-  for (const [id, out] of Object.entries(state.outbox)) if (out?.wait && session(id)?.channel_id) keep.add(id);
+  // items ZeroClaw sends when free: their channel turns show live
+  for (const [id, o] of outboxes) if (session(id)?.channel_id && o.items.some((i) => i.send_at === null || i.send_at === undefined)) keep.add(id);
   for (const c of convs.values()) {
     if (!c.channel || keep.has(c.id) || !c.keep) continue;
     console.log(`broker: ${c.id}: channel thread no longer kept open`);
@@ -805,7 +739,6 @@ function onChannelEvent(c: Conv, m: GatewayEvent) {
       }
       c.openError = null;
       c.backoff = 0;
-      releaseSession(c);
       // reopened mid-turn: the gateway replays a running turn by itself; none = it ended meanwhile
       if (c.status === "running" && !c.finishing) armStartCheck(c, true);
       return;
@@ -816,6 +749,10 @@ function onChannelEvent(c: Conv, m: GatewayEvent) {
       return;
     case "session_appended":
       return appended(c.id, m);
+    case "outbox":
+      return onOutbox(c, m);
+    case "outbox_sent":
+      return onOutboxSent(c, m);
     case "accepted": {
       const w = c.waiters.shift();
       if (!w) return console.warn(`broker: ${c.id}: accepted ${m.message_id} without a waiting send`);
@@ -979,7 +916,7 @@ function channelClosed(c: Conv, reason: string, opened: boolean) {
   const following = c.status === "running" && !c.finishing;
   if (refused) {
     console.warn(`broker: ${c.id}: channel socket closed after refusal: ${error}`);
-    // unknown session: no error banner, a waiting outbox says so (waitForSession)
+    // unknown session (deleted, e.g. /new): no error banner, the next inbound message recreates it
     if (!sessionUnknown(refused) || following) c.error = refused;
     if (following) {
       record(c, { type: "error", message: error });
@@ -1228,7 +1165,6 @@ function recoverInflight() {
 // Never resent from here. Limits are per provider ref; someclaw only holds new messages of a conversation whose own
 // provider is limited (holdFor): Anthropic plan windows for anthropic.*, ZeroClaw's 429s (GET /api/rate-limits) per ref.
 
-const RESUME_MARGIN_MS = 20_000; // after a usage window's reported reset (rounded to the minute: shown times stay hh:00)
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const PARK_GRACE_MS = 60_000; // after resume_at without a resumed turn: look again
 const LIMITS_STALE_MS = 30_000;
@@ -1397,179 +1333,220 @@ function adoptParked(id: string, resumeAt: string | undefined) {
   void recover(c);
 }
 
-const resumeTimers = new Map<string, Timer>();
+// ---------- outbox (ZeroClaw's, zeroclaw-patches 0024) ----------
+// Messages queued after a running turn or at a full window, scheduled ones and late steers live in ZeroClaw's session
+// outbox: it sends one item per turn (never joined: a turn's tool context grows) once the session is free and its
+// provider isn't rate limited, and pauses after a failed or stopped turn. The broker mirrors it (`outbox` frames, list
+// poll), adds/edits/drops items over REST and follows the turns it starts: `outbox_sent` (gateway sessions run it
+// headless: attached here; channel sessions stream it on the channel socket like any channel turn).
 
-function armResume(id: string) {
-  clearTimeout(resumeTimers.get(id));
-  const r = state.resume[id];
-  if (!r) return;
-  const delay = Math.max(0, Date.parse(r.at) - Date.now());
-  resumeTimers.set(
-    id,
-    setTimeout(() => (delay > MAX_TIMER_MS ? armResume(id) : resumeNow(id)), Math.min(delay, MAX_TIMER_MS)),
-  );
+const gwOutbox = outboxClient(GATEWAY, () => state.token);
+/** Sessions whose outbox has items or is paused. */
+const outboxes = new Map<string, GwOutbox>();
+/** Item id -> content: outbox_sent may come after the `outbox` frame that dropped the item. */
+const itemText = new Map<string, string>();
+const ITEM_TEXT_KEPT = 500;
+let outboxMissing = false; // gateway without the outbox routes (< 0024): logged once
+let migrateError: string | null = null;
+let migratedAt = 0;
+const MIGRATE_RETRY_MS = 60_000;
+
+const legacyPending = () => Object.keys(state.resume).length + Object.keys(state.outbox).length + Object.keys(state.scheduled).length > 0;
+
+function outboxOf(id: string) {
+  const ui = toUi(outboxes.get(id), usage().windows);
+  const legacy = legacyItems(id);
+  if (!legacy.length) return ui;
+  const held = ui.outbox?.held ?? `not in ZeroClaw's outbox yet (${migrateError ?? "migrating"}): nothing sends these until they moved, Edit takes one back`;
+  return { ...ui, outbox: { items: [...(ui.outbox?.items ?? []), ...legacy], held } };
 }
 
-/** Held messages go out (reset reached, or "send now"): the first now without asking holdFor again, the rest one
- * turn each after it (outbox). */
-function resumeNow(id: string) {
-  clearTimeout(resumeTimers.get(id));
-  resumeTimers.delete(id);
-  const r = state.resume[id];
-  if (!r) return;
-  delete state.resume[id];
-  const [first, ...rest] = r.queued ?? [];
-  if (rest.length) state.outbox[id] = { items: [...rest, ...(state.outbox[id]?.items ?? [])], held: null };
-  save();
-  console.log(`broker: ${id}: ${r.queued?.length ?? 0} held message(s) go out one turn each (${r.provider ?? "provider unknown"}, ${r.source ?? "usage"} hold)`);
-  if (!first) return kick(id);
-  const c = conv(id);
-  if (c.status === "running" || c.finishing || runningElsewhere.has(id)) {
-    // a turn runs meanwhile: everything goes after it
-    state.outbox[id] = { items: [first, ...(state.outbox[id]?.items ?? [])], held: null };
-    save();
-    return kick(id);
+/** Messages older someclaw kept itself that didn't make it into ZeroClaw's outbox yet: shown (Edit), never lost. */
+function legacyItems(id: string): OutboxItem[] {
+  return [
+    ...(state.resume[id]?.queued ?? []).map((text, i) => ({ id: `legacy:held:${i}`, text, source: "legacy" })),
+    ...(state.outbox[id]?.items ?? []).map((text, i) => ({ id: `legacy:outbox:${i}`, text, source: "legacy" })),
+    ...(state.scheduled[id] ?? []).map((s, i) => ({ id: `legacy:scheduled:${i}`, text: s.text, source: "legacy" })),
+  ];
+}
+
+function dropLegacy(id: string, item: string): boolean {
+  const [, kind, n] = item.split(":");
+  const i = Number(n);
+  const list = kind === "held" ? state.resume[id]?.queued : kind === "outbox" ? state.outbox[id]?.items : kind === "scheduled" ? state.scheduled[id] : undefined;
+  if (!list || !Number.isInteger(i) || i < 0 || i >= list.length) return false;
+  list.splice(i, 1);
+  if (!list.length) {
+    if (kind === "held") delete state.resume[id];
+    else if (kind === "outbox") delete state.outbox[id];
+    else delete state.scheduled[id];
   }
-  void startTurn(c, first);
-}
-
-/** Message while the conversation's provider is limited (holdFor): held until the reset instead of a turn that only
- * gets parked. Joins the conversation's wait when it has one; `join` (composer Enter = steer) goes into its last held
- * message instead of its own entry. False: not limited, send it now. */
-function queueMessage(id: string, text: string, join = false): false | "held" | "joined" {
-  const provider = providerOf(id);
-  const hold = holdFor(provider, usage().windows, limits.providers);
-  if (!hold) return false;
-  const r = state.resume[id];
-  const into = join ? joinHeld(r, text) : null;
-  if (into !== null) console.log(`broker: ${id}: Enter-steer joined into held message ${into + 1}/${r!.queued!.length}, one turn after the reset`);
-  else if (join) console.debug(`broker: ${id}: Enter-steer at a hold, nothing held yet: queued as its own message`);
-  if (into === null && r) (r.queued ??= []).push(text);
-  else if (!r) {
-    const at = new Date(Date.parse(hold.at) + RESUME_MARGIN_MS).toISOString();
-    const why = hold.source === "usage" ? `${hold.window} usage at 100%, resets ${hold.at}` : `${provider} rate limited until ${hold.at} (ZeroClaw 429${hold.window ? `, ${hold.window}` : ""})`;
-    state.resume[id] = { at, reason: `${why}: queued until then`, attempt: 0, ...(hold.source === "usage" && { window: hold.window }), queued: [text], queuedOnly: true, provider, source: hold.source };
-    noteFirst(id, text);
-    armResume(id);
-  }
-  save();
-  console.log(`broker: ${id}: message held for ${provider ?? "unknown provider"} (${hold.source}) until ${state.resume[id]!.at} (${state.resume[id]!.queued!.length} held)`);
-  return into === null ? "held" : "joined";
-}
-
-// ---------- outbox: one message per turn ----------
-// Queued (full window) and scheduled messages go out one turn each, never joined: a turn's tool calls stay in its
-// context until it ends, so several tasks in one message cost far more tokens than the same tasks one by one. Only an
-// explicit Enter-steer at a hold joins (queueMessage `join`).
-
-function takeOutbox(id: string) {
-  const items = state.outbox[id]?.items ?? [];
-  delete state.outbox[id];
-  return items;
-}
-
-const kickTimers = new Map<string, Timer>();
-
-/** Sends the outbox's next message when the conversation is free; finish() calls it again after that turn. */
-function kick(id: string) {
-  clearTimeout(kickTimers.get(id));
-  kickTimers.delete(id);
-  const out = state.outbox[id];
-  if (!outboxReady(out)) return broadcastList();
-  const c = conv(id);
-  if (c.status === "running" || c.finishing) return; // finish() kicks
-  // Turn from another channel (WhatsApp, ...): no finish() here, look again later.
-  if (runningElsewhere.has(id)) return void kickTimers.set(id, setTimeout(() => kick(id), 30_000));
-  if (state.resume[id]) {
-    // rate-limited: the outbox joins the wait
-    (state.resume[id].queued ??= []).push(...takeOutbox(id));
-    save();
-    return broadcastList();
-  }
-  const text = out!.items.shift()!;
-  if (!out!.items.length) delete state.outbox[id];
-  if (queueMessage(id, text)) {
-    // limited: the rest waits with it (queueMessage just made the wait; TS narrowed state.resume[id] above)
-    (state.resume as Record<string, Resume>)[id]!.queued!.push(...takeOutbox(id));
-    save();
-    return broadcastList();
-  }
-  save();
-  console.log(`broker: ${id}: sending next held-back message (${state.outbox[id]?.items.length ?? 0} more after it)`);
-  startTurn(c, text);
-}
-
-// ---------- scheduled sends ----------
-// "Send at the next session / weekly reset" with usage left: the broker moves it into the outbox at that time.
-
-const scheduleTimers = new Map<string, Timer>();
-
-function schedule(id: string, text: string, window: string) {
-  const provider = providerOf(id);
-  if (!anthropic(provider)) throw new Error(`runs on ${provider}: Anthropic usage resets don't apply to it`);
-  const w = usage().windows.find((w) => w.key === window);
-  if (!w) throw new Error(`no usage window ${window} (usage: ${usage().error ?? "not loaded yet"})`);
-  if (!w.resets_at) throw new Error(`${w.label} window has no reset time (not started yet: nothing used in it)`);
-  const at = Date.parse(w.resets_at) + RESUME_MARGIN_MS;
-  if (at <= Date.now()) throw new Error(`${w.label} reset ${w.resets_at} already passed, usage not refreshed yet: try again in a minute`);
-  const list = (state.scheduled[id] ??= []);
-  list.push({ text, at: new Date(at).toISOString(), window, label: w.label });
-  list.sort((a, b) => a.at.localeCompare(b.at));
-  noteFirst(id, text);
-  save();
-  console.log(`broker: ${id}: message scheduled for the ${window} reset, ${list.at(-1)!.at}`);
-  armScheduled(id);
-}
-
-function armScheduled(id: string) {
-  clearTimeout(scheduleTimers.get(id));
-  scheduleTimers.delete(id);
-  const next = state.scheduled[id]?.[0];
-  if (!next) return;
-  const delay = Math.max(0, Date.parse(next.at) - Date.now());
-  scheduleTimers.set(id, setTimeout(() => (delay > MAX_TIMER_MS ? armScheduled(id) : fireScheduled(id)), Math.min(delay, MAX_TIMER_MS)));
-}
-
-function fireScheduled(id: string) {
-  const list = state.scheduled[id] ?? [];
-  const due = list.filter((s) => Date.parse(s.at) <= Date.now());
-  const rest = list.filter((s) => Date.parse(s.at) > Date.now());
-  if (rest.length) state.scheduled[id] = rest;
-  else delete state.scheduled[id];
-  if (due.length) {
-    const out = (state.outbox[id] ??= { items: [], held: null });
-    out.items.push(...due.map((s) => s.text));
-    console.log(`broker: ${id}: ${due.length} scheduled message(s) due`);
-  }
-  save();
-  armScheduled(id);
-  kick(id);
-}
-
-function cancelResume(id: string) {
-  clearTimeout(resumeTimers.get(id));
-  resumeTimers.delete(id);
-  if (!state.resume[id]) return false;
-  delete state.resume[id];
   save();
   return true;
 }
 
-// Older versions resumed rate-limited turns themselves: ZeroClaw does now. Their queued messages go to the outbox.
-for (const { id, queued } of dropTurnResumes(state.resume)) {
-  console.warn(`broker: ${id}: dropped an old someclaw turn resume (ZeroClaw resumes rate-limited turns itself now)${queued.length ? `, ${queued.length} queued message(s) moved to the outbox` : ""}`);
-  if (queued.length) state.outbox[id] = { items: [...queued, ...(state.outbox[id]?.items ?? [])], held: null };
-  save();
+function setOutbox(id: string, o: GwOutbox | null) {
+  const prev = outboxes.get(id);
+  for (const i of o?.items ?? []) {
+    itemText.delete(i.id);
+    itemText.set(i.id, i.content);
+  }
+  while (itemText.size > ITEM_TEXT_KEPT) itemText.delete(itemText.keys().next().value!);
+  if (o && outboxBusy(o)) outboxes.set(id, o);
+  else outboxes.delete(id);
+  const n = o?.items.length ?? 0;
+  if ((prev?.items.length ?? 0) !== n || !!prev?.paused !== !!o?.paused)
+    console.debug(`broker: ${id}: outbox ${n} item(s)${o?.paused ? `, paused (${o.paused_error ?? "no error"})` : ""}`);
+  broadcastList();
 }
-for (const id of Object.keys(state.resume)) armResume(id);
-for (const id of Object.keys(state.scheduled)) armScheduled(id);
-// Outbox left by a restart mid-chain: the turn in flight is reattached/resent first (finish() kicks), else go on now.
-setTimeout(() => Object.keys(state.outbox).forEach(kick), 5_000);
 
-// Usage for the sidebar, and what queueMessage decides on. Polled while a browser is open or messages wait.
+/** Fresh copy of one session's outbox (after a change made here, or a list summary that differs from the cache). */
+async function syncOutbox(id: string) {
+  try {
+    setOutbox(id, await gwOutbox.get(id));
+  } catch (e) {
+    if (e instanceof OutboxError && e.status === 404 && !routeMissing(e)) return setOutbox(id, null); // session gone
+    console.error(`broker: ${id}: outbox: ${msg(e)}`);
+  }
+}
+
+/** List poll: legacy messages migrated (retried every minute while some are left), then GET /api/outbox and a fresh
+ * copy of every session whose summary differs. A turn of an outbox item that started while no socket here got its
+ * outbox_sent (gateway sessions): followed now (attach), prompt = the item that left. */
+async function refreshOutboxes() {
+  if (legacyPending() && Date.now() - migratedAt > MIGRATE_RETRY_MS) await migrate();
+  let list;
+  try {
+    list = await gwOutbox.list();
+  } catch (e) {
+    if (!routeMissing(e)) return console.error(`broker: outbox list: ${msg(e)}`);
+    if (!outboxMissing) console.warn(`broker: gateway has no outbox routes (${msg(e)}): ZeroClaw before zeroclaw-patches 0024, queueing and scheduling fail until it's updated`);
+    outboxMissing = true;
+    return;
+  }
+  if (outboxMissing) console.log("broker: gateway has outbox routes now (zeroclaw-patches 0024)");
+  outboxMissing = false;
+  const before = new Map(outboxes);
+  const listedIds = new Set(list.map((s) => s.session_id));
+  for (const id of outboxes.keys()) if (!listedIds.has(id)) setOutbox(id, null);
+  const stale = list.filter((s) => {
+    if (!s.count && !s.paused) return false;
+    const o = outboxes.get(s.session_id);
+    return !o || o.items.length !== s.count || o.paused !== s.paused || o.paused_error !== s.paused_error;
+  });
+  await Promise.all(stale.map((s) => syncOutbox(s.session_id)));
+  for (const [id, o] of before) {
+    if (!runningElsewhere.has(id) || channelOf(id)) continue;
+    const left = new Set((outboxes.get(id)?.items ?? []).map((i) => i.id));
+    const gone = o.items.find((i) => !left.has(i.id));
+    if (!gone) continue;
+    runningElsewhere.delete(id);
+    followOutboxTurn(conv(id), itemText.get(gone.id) ?? gone.content, gone.id, "list poll");
+  }
+}
+
+/** Persisted holds/outbox/scheduled of older someclaw -> ZeroClaw's outbox (server/outbox.ts migrateLegacy). */
+async function migrate() {
+  migratedAt = Date.now();
+  const r = await migrateLegacy(state, gwOutbox);
+  save();
+  migrateError = r.missing ? "gateway has no outbox routes yet, ZeroClaw before zeroclaw-patches 0024" : r.error;
+  if (r.migrated || r.kept) console.log(`broker: outbox migration: ${r.migrated} message(s) moved into ZeroClaw's outbox, ${r.kept} kept in state${r.kept ? " (retried every minute)" : ""}`);
+  broadcastList();
+}
+
+function onOutbox(c: Conv, m: GatewayEvent) {
+  if (!Array.isArray(m.items)) return console.warn(`broker: ${c.id}: outbox frame without items, dropped`);
+  const { type: _, ...o } = m;
+  setOutbox(c.id, o as unknown as GwOutbox);
+}
+
+/** ZeroClaw starts an outbox item's turn. Gateway session: headless, followed via attach. Channel: its channel turn
+ * streams on this socket by itself. */
+function onOutboxSent(c: Conv, m: GatewayEvent) {
+  const item = String(m.item_id ?? "");
+  const cached = outboxes.get(c.id);
+  const text = itemText.get(item) ?? cached?.items.find((i) => i.id === item)?.content ?? null;
+  itemText.delete(item);
+  if (cached?.items.some((i) => i.id === item)) setOutbox(c.id, { ...cached, items: cached.items.filter((i) => i.id !== item) });
+  if (c.channel) return console.log(`broker: ${c.id}: ZeroClaw sends outbox item ${item} as a channel turn`);
+  followOutboxTurn(c, text, item, "outbox_sent");
+}
+
+function followOutboxTurn(c: Conv, text: string | null, item: string, via: string) {
+  if (c.status === "running" || c.finishing) {
+    c.outboxNext.push(text);
+    return console.log(`broker: ${c.id}: outbox item ${item} started (${via}) while the last turn finishes here, following it after`);
+  }
+  startOutboxTurn(c, text, `item ${item}, ${via}`);
+}
+
+/** Turn ZeroClaw runs headless for an outbox item: followed like a reattached turn (recover() attaches). */
+function startOutboxTurn(c: Conv, text: string | null, what: string) {
+  console.log(`broker: ${c.id}: following ZeroClaw's outbox turn (${what})`);
+  begin(c, text);
+  c.expectUntil = Date.now() + QUEUED_START_MS;
+  c.recovering = true;
+  void recover(c);
+}
+
+/** New outbox item (sendAt: unix seconds, null = when the session is free). False: refused (fail got the error). */
+async function outboxAdd(id: string, text: string, sendAt: number | null, why: string, fail: Fail): Promise<boolean> {
+  try {
+    const item = await gwOutbox.enqueue(id, text, sendAt);
+    itemText.set(item.id, text);
+    noteFirst(id, text);
+    console.log(`broker: ${id}: ${why}: item ${item.id} into ZeroClaw's outbox${sendAt !== null ? `, send_at ${new Date(sendAt * 1000).toISOString()}` : ""}`);
+    void syncOutbox(id);
+    return true;
+  } catch (e) {
+    console.error(`broker: ${id}: ${why}: outbox enqueue failed (${e instanceof OutboxError ? `${e.status} ${e.code}` : msg(e)})`);
+    fail(msg(e));
+    return false;
+  }
+}
+
+/** Message while the conversation's provider is limited (holdFor): into ZeroClaw's outbox instead of a turn that only
+ * gets parked. Full usage window: sent at its reset (+ margin); 429: when free (ZeroClaw waits for that limit itself).
+ * join (composer Enter = steer): appended to the last outbox item instead (one turn with it). */
+async function holdMessage(id: string, text: string, hold: Hold, join: boolean, fail: Fail): Promise<string | undefined> {
+  const last = join ? outboxes.get(id)?.items.at(-1) : undefined;
+  if (last) {
+    try {
+      const item = await gwOutbox.patch(id, last.id, { content: joinMessages(last.content, text) });
+      itemText.set(item.id, item.content);
+      console.log(`broker: ${id}: Enter-steer at a hold joined into outbox item ${last.id}, one turn`);
+      void syncOutbox(id);
+      return "joined into the last queued message";
+    } catch (e) {
+      if (!(e instanceof OutboxError && e.code === "outbox_item_not_found")) {
+        console.error(`broker: ${id}: join into outbox item ${last.id} failed (${e instanceof OutboxError ? `${e.status} ${e.code}` : msg(e)})`);
+        return void fail(msg(e));
+      }
+      console.log(`broker: ${id}: outbox item ${last.id} already sent, Enter-steer at a hold queued as its own message`);
+    }
+  }
+  const sendAt = hold.source === "usage" ? unixSecs(Date.parse(hold.at) + RESUME_MARGIN_MS) : null;
+  const why = hold.source === "usage" ? `held, ${hold.window} usage full until ${hold.at}` : `held, ${hold.provider} rate limited until ${hold.at}`;
+  return (await outboxAdd(id, text, sendAt, why, fail)) ? "queued until the rate limit resets (ZeroClaw's outbox)" : undefined;
+}
+
+/** "Send at the next session / weekly reset" with usage left: an outbox item with send_at. Anthropic only. */
+async function schedule(id: string, text: string, window: string, fail: Fail) {
+  const provider = providerOf(id);
+  const refuse = (why: string) => void fail(`schedule: ${why}`);
+  if (!anthropic(provider)) return refuse(`runs on ${provider}: Anthropic usage resets don't apply to it`);
+  const w = usage().windows.find((w) => w.key === window);
+  if (!w) return refuse(`no usage window ${window} (usage: ${usage().error ?? "not loaded yet"})`);
+  if (!w.resets_at) return refuse(`${w.label} window has no reset time (not started yet: nothing used in it)`);
+  const at = Date.parse(w.resets_at) + RESUME_MARGIN_MS;
+  if (at <= Date.now()) return refuse(`${w.label} reset ${w.resets_at} already passed, usage not refreshed yet: try again in a minute`);
+  await outboxAdd(id, text, unixSecs(at), `scheduled for the ${window} reset`, fail);
+}
+
+// Usage for the sidebar, and what holds decide on. Polled while a browser is open.
 onUsage(() => broadcastUsage());
-// Scheduled sends need fresh reset times too: a window that started meanwhile, and the check at send time.
-startUsagePoller(() => clients.size > 0 || Object.keys(state.resume).length > 0 || Object.keys(state.scheduled).length > 0);
+startUsagePoller(() => clients.size > 0);
 recoverInflight();
 
 
@@ -1661,7 +1638,7 @@ type Fail = (message: string) => void;
 
 // No queue: a message while rocky works goes straight into the running turn (steer, the gateway folds it in).
 /** Returns what happened (handoffs report it), undefined when refused (fail) or empty. join: steer semantics at a
- * rate-limit hold too (composer Enter): into the last held message; false (enqueue) keeps it a turn of its own. */
+ * rate-limit hold too (composer Enter): into the last outbox item; false (enqueue) keeps it a turn of its own. */
 async function sendText(id: string, raw: string, fail: Fail, join = false): Promise<string | undefined> {
   const text = raw.trim();
   if (!text) return;
@@ -1679,43 +1656,17 @@ async function sendText(id: string, raw: string, fail: Fail, join = false): Prom
   }
   if (c.status !== "running") {
     await Promise.all([refreshLimits(), loadDefaultModel()]); // cached, refetched only when stale
-    // The reset fired during that await and the held message runs now: treated like any running turn (Enter steers
-    // it, Ctrl+Enter goes after it), never a second turn on top of it.
+    // An outbox turn started during that await (followed here now): treated like any running turn (Enter steers it,
+    // Ctrl+Enter goes after it), never a second turn on top of it.
     if ((c.status as Conv["status"]) === "running") {
-      console.log(`broker: ${id}: a turn started while this message was on its way (held message released?), ${join ? "steering it" : "queued after it"}`);
+      console.log(`broker: ${id}: a turn started while this message was on its way (outbox item sent?), ${join ? "steering it" : "queued after it"}`);
       if (!join) return enqueue(id, text, fail);
     }
   }
   if (c.status !== "running") {
-    const held = queueMessage(id, text, join);
-    if (held) {
-      broadcastList();
-      return held === "joined" ? "joined into the message queued until the rate limit resets" : "queued until the rate limit resets";
-    }
-    const r = state.resume[id];
-    if (r) {
-      // Reset passed before the wait fired: queued messages go first, one turn each, then this (Enter: joined into
-      // the last of them).
-      const into = join ? joinHeld(r, text) : null;
-      if (into === null) (r.queued ??= []).push(text);
-      else console.log(`broker: ${id}: Enter-steer joined into held message ${into + 1}/${r.queued!.length}, reset passed: sending now`);
-      resumeNow(id);
-      return into === null ? "queued behind the rate-limited messages, sending now" : "joined into the rate-limited message, sending now";
-    }
-    if (channel) {
-      const out = state.outbox[id];
-      if (out?.wait) {
-        // one turn per message, in order: behind the ones waiting for the session
-        out.items.push(text);
-        save();
-        console.log(`broker: ${id}: message queued behind ${out.items.length - 1} waiting for the ${channel} session`);
-        broadcastList();
-        return `queued: ${channel} conversation unknown to ZeroClaw until a new message arrives there`;
-      }
-      let waiting: string | undefined;
-      const r = await channelSend(c, text, (e) => (sessionUnknown(e) ? (waiting = waitForSession(c, text, e)) : fail(e)));
-      return r ?? waiting;
-    }
+    const hold = holdFor(providerOf(id), usage().windows, limits.providers);
+    if (hold) return holdMessage(id, text, hold, join, fail);
+    if (channel) return channelSend(c, text, fail);
     await startTurn(c, text);
     return "started a turn";
   }
@@ -1777,12 +1728,7 @@ async function enqueue(id: string, raw: string, fail: Fail): Promise<string | un
   const c = conv(id);
   // idle: sendText without join, so at a rate-limit hold it's its own held message (Ctrl+Enter, handoffs)
   if (c.status !== "running" && !c.finishing && !runningElsewhere.has(id)) return sendText(id, text, fail);
-  (state.outbox[id] ??= { items: [], held: null }).items.push(text);
-  save();
-  console.log(`broker: ${id}: message queued after the running turn (${state.outbox[id]!.items.length} in outbox)`);
-  broadcastList();
-  kick(id); // running/finishing: finish() kicks; elsewhere: looks again in 30 s
-  return "queued after rocky's running turn (outbox)";
+  return (await outboxAdd(id, text, null, "queued after the running turn", fail)) ? "queued after rocky's running turn (ZeroClaw's outbox)" : undefined;
 }
 
 /** POST /someclaw/send (dev-env bin/someclaw-thread send: Claude Code handoffs). Same paths as the composer's enqueue:
@@ -1852,15 +1798,25 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
     }
 
     case "flush": {
-      if (state.resume[m.id]) {
-        console.log(`broker: ${m.id}: send now (${ws.data.ua}, provider ${providerOf(m.id) ?? "unknown"}, ${state.resume[m.id]!.source ?? "usage"} hold)`);
-        return resumeNow(m.id);
+      // legacy messages: "send next" retries their migration right away
+      if (legacyPending()) {
+        migratedAt = 0;
+        void refresh();
       }
-      const out = state.outbox[m.id];
-      if (!out?.items.length) return fail("send now: nothing waiting");
-      out.held = out.wait = null;
-      save();
-      return kick(m.id);
+      try {
+        if (m.item?.startsWith("legacy:")) return fail("send now: not in ZeroClaw's outbox yet (migration retrying), Edit takes it back");
+        if (m.item) {
+          await gwOutbox.patch(m.id, m.item, { send_at: null });
+          console.log(`broker: ${m.id}: outbox item ${m.item} sends when free instead of at its time (${ws.data.ua}, provider ${providerOf(m.id) ?? "unknown"})`);
+        } else if (outboxes.get(m.id)?.paused) {
+          setOutbox(m.id, await gwOutbox.resume(m.id));
+          console.log(`broker: ${m.id}: outbox resumed (${ws.data.ua})`);
+        } else if (!legacyItems(m.id).length) return fail("send now: nothing waiting");
+      } catch (e) {
+        console.error(`broker: ${m.id}: send now failed (${e instanceof OutboxError ? `${e.status} ${e.code}` : msg(e)})`);
+        return fail(`send now: ${msg(e)}`);
+      }
+      return void syncOutbox(m.id);
     }
 
     case "schedule": {
@@ -1869,28 +1825,23 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       const ro = await notListed();
       if (ro) return fail(ro);
       await loadDefaultModel();
-      try {
-        schedule(m.id, text, m.window);
-      } catch (e) {
-        return fail(`schedule: ${msg(e)}`);
-      }
-      return broadcastList();
+      return schedule(m.id, text, m.window, fail);
     }
 
     case "unqueue": {
-      const list = m.list === "outbox" ? state.outbox[m.id]?.items : m.list === "scheduled" ? state.scheduled[m.id] : state.resume[m.id]?.queued;
-      if (!list || m.index < 0 || m.index >= list.length) return fail(`unqueue: no ${m.list} message ${m.index}`);
-      list.splice(m.index, 1);
-      if (!list.length) {
-        if (m.list === "outbox") delete state.outbox[m.id];
-        else if (m.list === "scheduled") delete state.scheduled[m.id];
-        else {
-          cancelResume(m.id); // nothing left to send at the reset
-        }
+      if (m.item.startsWith("legacy:")) {
+        if (!dropLegacy(m.id, m.item)) return fail(`unqueue: no message ${m.item}`);
+        console.log(`broker: ${m.id}: not yet migrated message ${m.item} taken back (${ws.data.ua})`);
+        return broadcastList();
       }
-      if (m.list === "scheduled") armScheduled(m.id);
-      save();
-      return broadcastList();
+      try {
+        await gwOutbox.remove(m.id, m.item);
+        console.log(`broker: ${m.id}: outbox item ${m.item} taken back (${ws.data.ua})`);
+      } catch (e) {
+        console.error(`broker: ${m.id}: outbox delete ${m.item} failed (${e instanceof OutboxError ? `${e.status} ${e.code}` : msg(e)})`);
+        fail(`unqueue: ${msg(e)}${e instanceof OutboxError && e.code === "outbox_item_not_found" ? " (already sent?)" : ""}`);
+      }
+      return void syncOutbox(m.id);
     }
 
     case "search": {
@@ -1907,13 +1858,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
     }
 
     case "abort": {
-      // Stop = stop the chain too; the UI puts the outbox back into the composer.
-      if (state.outbox[m.id]) {
-        delete state.outbox[m.id];
-        save();
-        broadcastList();
-      }
-      if (cancelResume(m.id)) return broadcastList();
+      // ZeroClaw pauses the outbox after a stopped turn: its items stay (resume or take them back)
       const c = convs.get(m.id);
       const parked = c?.status === "running" ? c.parked : undefined;
       if (parked) {
@@ -1947,7 +1892,6 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       console.log(`broker: ${m.archived ? "archive" : "unarchive"} ${m.id} (${ws.data.ua})`);
       if (m.archived) {
         state.archived[m.id] = new Date().toISOString();
-        cancelResume(m.id); // archived = done: held messages dropped
       } else delete state.archived[m.id];
       save();
       return broadcastList();
@@ -1961,7 +1905,6 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       await refresh();
       const c = conv(m.id);
       if (c.status === "running" || c.finishing || runningElsewhere.has(m.id)) return fail("reset: a turn is running, stop it first");
-      cancelResume(m.id);
       // Fresh gateway socket for the next turn: it seeds from the truncated transcript.
       dropUpstream(c, "reset");
       try {
