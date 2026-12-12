@@ -35,6 +35,8 @@ export type IssueDetail = {
   url: string;
   /** OPEN / CLOSED (MERGED for a PR number) as gh reports it. */
   state: string;
+  /** COMPLETED / NOT_PLANNED / REOPENED / DUPLICATE or ""; absent in copies cached before it existed. */
+  stateReason?: string;
   labels: TodoLabel[];
   assignees: string[];
   author: string;
@@ -42,6 +44,17 @@ export type IssueDetail = {
   body: string;
   comments: { author: string; createdAt: string; body: string }[];
 };
+
+/** The list without `repo#number` (repos left empty disappear, total drops), after a close (server cache, sidebar). */
+export function dropIssue(t: Todos, repo: string, number: number): Todos {
+  const r = t.repos.find((x) => x.repo === repo);
+  if (!r?.issues.some((i) => i.number === number)) return t;
+  const repos = t.repos.map((x) => (x === r ? { ...x, issues: x.issues.filter((i) => i.number !== number) } : x)).filter((x) => x.issues.length);
+  return { ...t, total: t.total - 1, repos };
+}
+
+/** POST /someclaw/todos/issue: close (reason defaults to completed) or reopen; answers with the IssueDetail after it. */
+export type IssueStateChange = { repo: string; number: number; state: "closed" | "open"; reason?: "completed" | "not planned" };
 
 /** ISO → "2026-11-30 14:05 UTC": the same in every browser and in tests. */
 const utc = (iso: string) => (Number.isNaN(Date.parse(iso)) ? iso || "?" : new Date(iso).toISOString().slice(0, 16).replace("T", " ") + " UTC");
