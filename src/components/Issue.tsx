@@ -1,10 +1,10 @@
 // GitHub-like issue page (title, state, timeline of body + comments, labels/assignees column) for the new-conversation
 // slot, the user message a conversation started with and a conversation's issue panel (Ctrl+Shift+1). Body and comments render with the assistant's Markdown.
 import { useEffect, useLayoutEffect, useRef } from "react";
-import { CircleCheck, CircleDot, ExternalLink, Loader, RotateCcw, X } from "lucide-react";
+import { CircleCheck, CircleDot, CircleSlash, ExternalLink, Loader, RotateCcw, X } from "lucide-react";
 import type { IssueDetail, IssueMark, IssueRef, TodoLabel } from "../../shared/todos";
 import { ago, when } from "../lib/time";
-import { useIssue, type IssueState } from "../lib/todos";
+import { useIssue, useIssueState, type IssueState } from "../lib/todos";
 import { Markdown } from "./Markdown";
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
@@ -32,7 +32,7 @@ export function IssueView({ issue, state: { detail, stale, error, loading, retry
           )}
         </div>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted">
-          {detail && <StateBadge state={detail.state} />}
+          {detail && <StateBadge state={detail.state} reason={detail.stateReason} />}
           <span className="font-mono text-xs">{issue.repo}</span>
           {detail && (
             <span>
@@ -65,6 +65,7 @@ export function IssueView({ issue, state: { detail, stale, error, loading, retry
             {detail.comments.map((c, i) => (
               <Comment key={i} author={c.author} at={c.createdAt} body={c.body} verb="commented" />
             ))}
+            {(detail.state === "OPEN" || detail.state === "CLOSED") && <StateActions issue={issue} open={detail.state === "OPEN"} retry={retry} />}
           </ol>
         </div>
       ) : (
@@ -79,13 +80,43 @@ export function IssueView({ issue, state: { detail, stale, error, loading, retry
   );
 }
 
-function StateBadge({ state }: { state: string }) {
+function StateBadge({ state, reason }: { state: string; reason?: string }) {
   const open = state === "OPEN";
+  const notPlanned = state === "CLOSED" && reason === "NOT_PLANNED";
   return (
-    <span className={`inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-sm font-medium text-base ${open ? "bg-ok" : "bg-done"}`}>
-      {open ? <CircleDot size={15} /> : <CircleCheck size={15} />}
-      {open ? "Open" : state === "CLOSED" ? "Closed" : state.charAt(0) + state.slice(1).toLowerCase()}
+    <span className={`inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-sm font-medium text-base ${open ? "bg-ok" : notPlanned ? "bg-muted" : "bg-done"}`}>
+      {open ? <CircleDot size={15} /> : notPlanned ? <CircleSlash size={15} /> : <CircleCheck size={15} />}
+      {open ? "Open" : notPlanned ? "Closed as not planned" : state === "CLOSED" ? "Closed" : state.charAt(0) + state.slice(1).toLowerCase()}
     </span>
+  );
+}
+
+const ACTION = "flex h-8 items-center gap-1.5 rounded-md border border-line-strong px-3 text-sm text-fg-2 transition-colors hover:bg-elevated hover:text-fg disabled:opacity-60";
+
+/** Close (completed / not planned) or reopen, under the timeline like GitHub; gh's error as is when it fails. */
+function StateActions({ issue, open, retry }: { issue: IssueRef; open: boolean; retry: () => void }) {
+  const { busy, error, change } = useIssueState(issue, retry);
+  const spin = <Loader size={15} className="animate-spin" />;
+  return (
+    <li className="flex flex-col items-end gap-2 @md:pl-11">
+      <div className="flex flex-wrap justify-end gap-2">
+        {open ? (
+          <>
+            <button type="button" onClick={() => change("closed", "not planned")} disabled={!!busy} title="gh issue close --reason 'not planned'" className={ACTION}>
+              {busy ? spin : <CircleSlash size={15} />} Close as not planned
+            </button>
+            <button type="button" onClick={() => change("closed", "completed")} disabled={!!busy} title="gh issue close --reason completed" className={ACTION}>
+              {busy ? spin : <CircleCheck size={15} className="text-done" />} Close issue
+            </button>
+          </>
+        ) : (
+          <button type="button" onClick={() => change("open")} disabled={!!busy} title="gh issue reopen" className={ACTION}>
+            {busy ? spin : <CircleDot size={15} className="text-ok" />} Reopen issue
+          </button>
+        )}
+      </div>
+      {error && <p className="max-w-full font-mono text-xs break-words text-err">{error.message}</p>}
+    </li>
   );
 }
 

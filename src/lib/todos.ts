@@ -1,8 +1,9 @@
 // Sidebar issues: GET /someclaw/todos (server/todos.ts). Shows the IndexedDB copy first, then the server's. The request
 // can take a while (gh, up to 20 s on a refresh), so it registers with away.ts: aborted on leave, retried on back.
-// Same for the issue picked as a new conversation's context (GET /someclaw/todos/issue, prefetched on pick).
+// Same for the issue picked as a new conversation's context (GET /someclaw/todos/issue, prefetched on pick) and for
+// closing/reopening one (POST there): its answer goes to every useIssue of that issue and to the sidebar list.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { IssueDetail, IssueRef, Todos } from "../../shared/todos";
+import { dropIssue, type IssueDetail, type IssueRef, type IssueStateChange, type Todos } from "../../shared/todos";
 import { onAway } from "./away";
 import { cacheGet, cachePut } from "./cache";
 import { getToken, HttpError } from "./gateway";
@@ -42,6 +43,21 @@ export function useTodos() {
       }
     }
   }, []);
+
+  // Closed here: out of the list right away (the server dropped it from its cache too); reopened: reload (server cache
+  // cleared, gh search may take a moment to list it again).
+  useEffect(
+    () =>
+      onIssueChanged((d) => {
+        if (d.state === "OPEN") return void load();
+        setTodos((t) => {
+          const next = t && dropIssue(t, d.repo, d.number);
+          if (next && next !== t) void cachePut(KEY, next);
+          return next;
+        });
+      }),
+    [load],
+  );
 
   useEffect(() => {
     let live = true;
@@ -92,6 +108,16 @@ export type IssueState = { detail: IssueDetail | null; stale: boolean; error: Er
  * server's copy arrived (absent for the IndexedDB one).
  */
 const known = new Map<string, { detail: IssueDetail; at?: number }>();
+type IssueListener = (d: IssueDetail) => void;
+const listeners = new Set<IssueListener>();
+const onIssueChanged = (f: IssueListener) => (listeners.add(f), () => void listeners.delete(f));
+/** An issue as the server has it now (after a close/reopen): known + IndexedDB copy, every useIssue + list updated. */
+function publishIssue(d: IssueDetail) {
+  known.set(`${d.repo}#${d.number}`, { detail: d, at: Date.now() });
+  void cachePut(`issue:${d.repo}#${d.number}`, d);
+  for (const f of listeners) f(d);
+}
+
 /** A server copy this young is shown as is on mount, without refetching (the slot → thread switch right after send). */
 const FRESH_MS = 60_000;
 
@@ -180,9 +206,103 @@ export function useIssue(ref: IssueRef | null): IssueState {
     };
   }, [key, attempt]);
 
+  useEffect(
+    () =>
+      onIssueChanged((d) => {
+        if (`${d.repo}#${d.number}` !== shown.current) return;
+        setDetail(d);
+        setStale(false);
+        setError(null);
+      }),
+    [],
+  );
+
   // ref changed, effect not run yet: the known copy of the new issue, not the old one's (nor a blank frame)
   const own = detail && `${detail.repo}#${detail.number}` === key;
   const have = own ? null : known.get(key);
   const mine = own ? detail : (have?.detail ?? null);
   return { detail: mine, stale: own ? stale : !!have && !have.at, error, loading, retry: () => setAttempt((n) => n + 1) };
+}
+
+export type IssueStateAction = {
+  /** The change running, null when idle. */
+  busy: IssueStateChange["state"] | null;
+  error: Error | null;
+  change: (state: IssueStateChange["state"], reason?: IssueStateChange["reason"]) => void;
+};
+
+/**
+ * Close / reopen `ref` (POST /someclaw/todos/issue); the issue as it is afterwards goes out via publishIssue. Leaving
+ * the page aborts the request (away.ts; gh may still finish server-side): on back, `retry` refetches the issue so the
+ * state shown is the real one.
+ */
+export function useIssueState(ref: IssueRef, retry: () => void): IssueStateAction {
+  const [busy, setBusy] = useState<IssueStateChange["state"] | null>(null);
+  const [error, setError] = useState<Error | null>(null);
+  const ctrl = useRef<AbortController | null>(null);
+  const retryRef = useRef(retry);
+  retryRef.current = retry;
+  const key = `${ref.repo}#${ref.number}`;
+
+  useEffect(() => {
+    let interrupted = false;
+    const off = onAway({
+      leave: () => {
+        if (!ctrl.current) return;
+        interrupted = true;
+        ctrl.current.abort();
+      },
+      back: () => {
+        if (interrupted) retryRef.current();
+        interrupted = false;
+      },
+    });
+    return () => {
+      off();
+      ctrl.current?.abort();
+    };
+  }, []);
+  // another issue in the same view: its own state
+  useEffect(() => {
+    ctrl.current?.abort();
+    setBusy(null);
+    setError(null);
+  }, [key]);
+
+  const change = useCallback(
+    async (state: IssueStateChange["state"], reason?: IssueStateChange["reason"]) => {
+      if (ctrl.current) return;
+      const c = (ctrl.current = new AbortController());
+      const body: IssueStateChange = { repo: ref.repo, number: ref.number, state, ...(reason ? { reason } : {}) };
+      console.info(`todos: ${state === "closed" ? `closing ${key} as ${reason ?? "completed"}` : `reopening ${key}`}`);
+      setBusy(state);
+      setError(null);
+      try {
+        const res = await fetch("/someclaw/todos/issue", {
+          method: "POST",
+          headers: { authorization: `Bearer ${getToken()}`, "content-type": "application/json" },
+          body: JSON.stringify(body),
+          signal: c.signal,
+        });
+        if (!res.ok) throw new HttpError(res.status, `POST /someclaw/todos/issue (${state} ${key}): ${res.status} ${await res.text()}`);
+        const d: IssueDetail = await res.json();
+        console.info(`todos: ${key} is ${d.state} now`);
+        publishIssue(d);
+      } catch (e) {
+        if (c.signal.aborted) return;
+        console.warn(`todos: ${state} ${key} failed:`, e);
+        setError(e instanceof Error ? e : new Error(String(e)));
+        // A 502 after the change went through (refetch failed): show what the issue really is.
+        retryRef.current();
+      } finally {
+        if (ctrl.current === c) {
+          ctrl.current = null;
+          setBusy(null);
+        }
+      }
+    },
+    [ref.repo, ref.number, key],
+  );
+
+  return { busy, error, change: (state, reason) => void change(state, reason) };
 }

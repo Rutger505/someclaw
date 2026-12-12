@@ -4,7 +4,7 @@ import { readdirSync, watch } from "node:fs";
 import { authorize, post, websocket, type Client } from "./server/broker";
 import { tokenValid } from "./server/gateway";
 import { download, upload } from "./server/uploads";
-import { issue, todos } from "./server/todos";
+import { issue, setIssueState, todos } from "./server/todos";
 import { flush } from "./server/state";
 import * as pairing from "./server/pairing";
 
@@ -90,6 +90,7 @@ Bun.serve<Client, never>({
     if (url.pathname === "/someclaw/upload" && req.method === "GET") return download(req);
     if (url.pathname === "/someclaw/todos" && req.method === "GET") return todos(req);
     if (url.pathname === "/someclaw/todos/issue" && req.method === "GET") return issue(req);
+    if (url.pathname === "/someclaw/todos/issue" && req.method === "POST") return setIssueState(req);
 
     // Pairing by approval (server/pairing.ts): request + poll from the browser, list/approve/deny from bin/pair.
     if (url.pathname === "/someclaw/pair/request" && req.method === "POST") {
