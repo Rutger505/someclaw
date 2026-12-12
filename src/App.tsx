@@ -266,7 +266,7 @@ function Pair({ onPaired }: { onPaired: () => void }) {
   const [error, setError] = useState("");
   return (
     <div className="flex h-full flex-col items-center justify-center gap-4 overflow-y-auto px-6 py-8 text-center">
-      <img src="/icon-192.png" alt="" className="size-12 rounded-xl ring-1 ring-accent-dim" />
+      <img src="/rocky-192.png" alt="" className="size-12 rounded-xl ring-1 ring-accent-dim" />
       <p className="text-lg font-medium">Pair Rocky</p>
       <form
         className="flex flex-col items-center gap-4"
