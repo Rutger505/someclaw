@@ -358,6 +358,9 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 }
               />
             ))}
+            {/* The running turn (streamed text + tool cards are in items) comes before the outbox: its reply lands first. */}
+            {parked && <ParkedCard parked={parked} onCancel={stop} />}
+            {running && !parked && !asking && items.at(-1)?.kind !== "agent" && <Thinking />}
             {conv?.error && !running && <Banner label="Turn failed" text={conv.error} />}
             {conv?.outbox && (
               <OutboxList
@@ -387,8 +390,6 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 }}
               />
             )}
-            {parked && <ParkedCard parked={parked} onCancel={stop} />}
-            {running && !parked && !asking && items.at(-1)?.kind !== "agent" && <Thinking />}
           </div>
         </div>
         {issueView && conv?.issue && <IssuePanel issue={conv.issue} column={COLUMN} />}
