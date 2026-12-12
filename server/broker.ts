@@ -133,7 +133,7 @@ const DOWN_RETRY_MS = 200;
 const convs = new Map<string, Conv>();
 const clients = new Set<ServerWebSocket<Client>>();
 let sessions: GatewaySession[] = [];
-let runningElsewhere = new Set<string>(); // turns started outside someclaw (dashboard, WhatsApp)
+let runningElsewhere = new Set<string>(); // running turns not followed here: channel turns (WhatsApp), until adopted
 let listError: string | null = null;
 let listDown = false; // last refresh failed because the gateway was down
 let listed = false; // `sessions` loaded at least once (empty before: a channel session would look like a gateway one)
@@ -258,7 +258,7 @@ function refresh() {
       // parked on a 429 (zeroclaw-patches 0020) and not followed here: follow it, so the resumed run streams in
       for (const r of running.sessions) if (r.parked && runningElsewhere.has(r.session_id) && session(r.session_id)) {
         runningElsewhere.delete(r.session_id);
-        adoptParked(r.session_id, r.resume_at);
+        adoptRunning(r.session_id, `parked turn on the gateway (resumes ${r.resume_at ?? "?"})`);
       }
       void refreshLimits();
       void loadDefaultModel();
@@ -273,6 +273,12 @@ function refresh() {
         void pushSnapshot(id).catch((e) => console.error(`broker: snapshot ${id}:`, msg(e)));
       }
       await refreshOutboxes();
+      // any other gateway turn not followed here (outbox item delivered before a poll saw it, dashboard, cron with no
+      // socket open): attach, so its live output shows. After refreshOutboxes: that path knows the prompt.
+      for (const id of [...runningElsewhere]) if (session(id) && !channelOf(id) && !convs.get(id)?.finishing) {
+        runningElsewhere.delete(id);
+        adoptRunning(id, "running on the gateway, not followed here");
+      }
       backfillFirst();
       backfillTitles();
       listError = null;
@@ -1281,7 +1287,7 @@ const providerOf = (id: string) => (channelOf(id) ? null : state.models[id]) ?? 
 function parkedFrame(c: Conv, m: GatewayEvent) {
   const p = parseParked(m);
   if (!p) return console.warn(`broker: ${c.id}: unusable rate_limit_wait ${JSON.stringify(m)}`);
-  // last turn still finishing: the list poll adopts this one once it's done (adoptParked)
+  // last turn still finishing: the list poll adopts this one once it's done (adoptRunning)
   if (c.finishing) return console.log(`broker: ${c.id}: turn ${p.turn_id} parked while the last one finishes, left to the list poll`);
   if (c.status !== "running") {
     console.log(`broker: ${c.id}: turn ${p.turn_id} started elsewhere is parked, following it`);
@@ -1357,11 +1363,12 @@ function armParkCheck(c: Conv) {
   }, delay);
 }
 
-/** Parked turn found running on the gateway (list poll) without being followed here: someclaw restarted, or started
- * elsewhere (cron, dashboard, WhatsApp). Attaching gets its park details and, later, the resumed run. */
-function adoptParked(id: string, resumeAt: string | undefined) {
+/** Turn found running on the gateway (list poll) without being followed here: someclaw restarted, or started elsewhere
+ * (outbox API, cron, dashboard; parked: also WhatsApp). Attaching streams it; parked: its park details and, later, the
+ * resumed run. */
+function adoptRunning(id: string, why: string) {
   const c = conv(id);
-  console.log(`broker: ${id}: parked turn on the gateway (resumes ${resumeAt ?? "?"}), following it`);
+  console.log(`broker: ${id}: ${why}, following it`);
   begin(c, null);
   if (session(id)?.channel_id) {
     upstream(c).then(() => armStartCheck(c), () => {}); // failures: channelClosed() retries
