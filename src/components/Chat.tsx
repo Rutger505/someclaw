@@ -663,7 +663,12 @@ function UserRow({ item, reset }: { item: Extract<Item, { kind: "user" }>; reset
         )}
         {item.handoff && (
           <span className="flex items-center gap-1 text-xs text-accent" title={`<handoff from="${item.handoff.from}" host="${item.handoff.host}">`}>
-            <Terminal size={12} /> from {item.handoff.from === "claude-code" ? "Claude Code" : item.handoff.from} @ {item.handoff.host}
+            <Terminal size={12} /> from {({ "claude-code": "Claude Code", rocky: "Rocky" } as Record<string, string>)[item.handoff.from] ?? item.handoff.from} @ {item.handoff.host}
+            {item.handoff.thread && (
+              <a href={`#${encodeURIComponent(item.handoff.thread)}`} className="flex items-center gap-1 hover:underline">
+                · <CornerDownRight size={12} /> source thread
+              </a>
+            )}
           </span>
         )}
         {item.skills && item.skills.length > 0 && (

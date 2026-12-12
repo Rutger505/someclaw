@@ -351,15 +351,16 @@ export function parseSkills(content: string): { text: string; skills?: LoadedSki
 }
 
 // ---------- handoffs ----------
-// Work handed over from Claude Code on one of Rutger's paired machines (bin/someclaw-thread send in dev-env). The model
-// reads the block (rocky's AGENTS.md says how to treat it); the UI shows its text with a "from Claude Code @ host" chip.
+// Work handed over with bin/someclaw-thread send (dev-env): from Claude Code on one of Rutger's paired machines, or from
+// rocky himself starting another thread (from="rocky", thread = the source conversation). The model reads the block
+// (rocky's AGENTS.md says how to treat it); the UI shows its text with a "from Claude Code @ host" chip.
 
-export type Handoff = { from: string; host: string };
+export type Handoff = { from: string; host: string; thread?: string };
 
-const HANDOFF_RE = /^<handoff from="([^"]*)" host="([^"]*)">\n?([\s\S]*?)\n?<\/handoff>\s*$/;
+const HANDOFF_RE = /^<handoff from="([^"]*)" host="([^"]*)"(?: thread="([^"]*)")?>\n?([\s\S]*?)\n?<\/handoff>\s*$/;
 
 export function parseHandoff(content: string): { text: string; handoff?: Handoff } {
   const m = HANDOFF_RE.exec(content);
   if (!m) return { text: content };
-  return { text: m[3]!, handoff: { from: m[1]!, host: m[2]! } };
+  return { text: m[4]!, handoff: { from: m[1]!, host: m[2]!, ...(m[3] && { thread: m[3] }) } };
 }

@@ -75,7 +75,7 @@ Bun.serve<Client, never>({
       return new Response(await res.text(), { status: res.status, headers: { "content-type": res.headers.get("content-type") ?? "text/plain" } });
     }
 
-    // Handoffs from Claude Code (dev-env bin/someclaw-thread send), with that machine's own pairing token (kept like a browser's).
+    // Handoffs from Claude Code or rocky himself (dev-env bin/someclaw-thread send), with that machine's own pairing token (kept like a browser's).
     if (url.pathname === "/someclaw/send" && req.method === "POST") {
       const token = req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
       if (!(await authorize(token))) return new Response("unauthorized: pair again", { status: 401 });
