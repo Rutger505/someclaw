@@ -5,6 +5,7 @@ import { cacheClear } from "./lib/cache";
 import { useVersionReload } from "./lib/useVersionReload";
 import { useBroker } from "./lib/broker";
 import { COMPOSER_KEYS, KEYMAP, useShortcuts } from "./lib/shortcuts";
+import { fieldKeepsPageKeys } from "./lib/scroll";
 import { Chat, type ChatHandle } from "./components/Chat";
 import { Kbd, Sidebar, type SidebarHandle } from "./components/Sidebar";
 import { ReloadBanner } from "./components/ReloadBanner";
@@ -164,6 +165,13 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
         return todos.refresh();
       case "help":
         return setHelp((x) => !x);
+      case "scroll-half-up":
+      case "scroll-half-down":
+      case "scroll-page-up":
+      case "scroll-page-down":
+        if (action.startsWith("scroll-page") && fieldKeepsPageKeys(document.activeElement)) return false;
+        // no message list (e.g. the issue slot without a conversation): the browser keeps the key
+        return chat.current?.scroll(action, e.repeat) ?? false;
     }
   });
 

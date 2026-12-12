@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import type { ScrollAction } from "./scroll";
 
 // One keymap for the whole app: the help overlay (Ctrl+/) lists it, so adding a shortcut = one entry + one handler.
 // Browser tabs keep Ctrl+1-9 for themselves: run someclaw as an app window (Chromium --app, Omarchy web app) for those.
@@ -16,13 +17,16 @@ export type Action =
   | "focus"
   | "search"
   | "refresh-issues"
-  | "help";
+  | "help"
+  | ScrollAction;
 
 type Key = Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "key" | "code">;
 type Binding = { action: Action; keys: string; label: string; match: (e: Key) => boolean };
 
 const ctrl = (e: Key) => (e.ctrlKey || e.metaKey) && !e.altKey;
 const alt = (e: Key) => e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
+// Ctrl alone, not Meta: Ctrl+U/D are vim keys, Cmd+U/D stay with the browser/OS.
+const ctrlOnly = (e: Key) => e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
 const bare = (e: Key) => !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
 
 export const KEYMAP: Binding[] = [
@@ -42,6 +46,11 @@ export const KEYMAP: Binding[] = [
   { action: "search", keys: "Ctrl+K", label: "Search conversations (titles + messages)", match: (e) => ctrl(e) && !e.shiftKey && e.code === "KeyK" },
   // Not Ctrl+R/Ctrl+Shift+R/F5: those reload the page. Alt+R is free in Chromium + Firefox (no menu accesskey R).
   { action: "refresh-issues", keys: "Alt+R", label: "Refresh sidebar issues", match: (e) => alt(e) && e.code === "KeyR" },
+  // Ctrl+U is view-source, Ctrl+D bookmark: consumed while someclaw has a message list.
+  { action: "scroll-half-up", keys: "Ctrl+U", label: "Scroll messages up half a page", match: (e) => ctrlOnly(e) && e.code === "KeyU" },
+  { action: "scroll-half-down", keys: "Ctrl+D", label: "Scroll messages down half a page", match: (e) => ctrlOnly(e) && e.code === "KeyD" },
+  { action: "scroll-page-up", keys: "PageUp", label: "Scroll messages up a page (not from search/rename fields)", match: (e) => bare(e) && e.key === "PageUp" },
+  { action: "scroll-page-down", keys: "PageDown", label: "Scroll messages down a page (not from search/rename fields)", match: (e) => bare(e) && e.key === "PageDown" },
   { action: "help", keys: "Ctrl+/", label: "Shortcuts", match: (e) => ctrl(e) && e.key === "/" },
 ];
 
