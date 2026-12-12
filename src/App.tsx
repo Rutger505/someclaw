@@ -1,5 +1,5 @@
 import { CircleAlert, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import { clearToken, getToken, pair, pollPairing, requestPairing } from "./lib/gateway";
 import { cacheClear } from "./lib/cache";
 import { useVersionReload } from "./lib/useVersionReload";
@@ -11,6 +11,7 @@ import { ReloadBanner } from "./components/ReloadBanner";
 import { groups } from "./lib/groups";
 import { useIssue, useTodos } from "./lib/todos";
 import type { IssueRef } from "../shared/todos";
+import { initialNav, nav } from "./lib/nav";
 
 export const DASHBOARD_URL = "https://zeroclaw.homelab.rutgerpronk.com";
 
@@ -38,7 +39,8 @@ const wideQuery = matchMedia("(min-width: 768px)");
 const hashId = () => decodeURIComponent(location.hash.slice(1)) || null;
 
 function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
-  const [route, setRoute] = useState(hashId);
+  // route, picked issue, issue panel: one reducer (src/lib/nav.ts), so "new" resets them together
+  const [{ route, issue, issueView }, go] = useReducer(nav, null, () => initialNav(hashId()));
   const [freshId, setFreshId] = useState(() => localStorage.getItem("fresh") ?? "");
   const openId = route ?? freshId;
   const { list, listError, snap, link, errors, dismissError, send, deliver, usage, limits, found, search, fresh } = useBroker(openId, onUnauthorized);
@@ -64,31 +66,36 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
   // Open GitHub issues, always in the sidebar (also loaded while it's closed: Ctrl+Shift+1-9 works then too).
   const todos = useTodos();
   const { active, issues, threads, surfaced, numbered } = groups(list, todos.todos);
-  /** Conversation whose issue panel is open (Ctrl+Shift+1 in a conversation started from an issue). */
-  const [issueView, setIssueView] = useState<string | null>(null);
-  /** Issue picked as the new conversation's context; fetched in full right away, dropped once in a conversation. */
-  const [issue, setIssue] = useState<IssueRef | null>(null);
+  // issueView: conversation whose issue panel is open (Ctrl+Shift+1 in a conversation started from an issue).
+  // issue: picked as the new conversation's context; fetched in full right away, dropped once in a conversation.
   const issueState = useIssue(issue);
-  useEffect(() => {
-    if (route) setIssue(null);
-  }, [route]);
 
-  /** null: the new-conversation slot. */
-  const open = (id: string | null) => {
-    setRoute(id);
+  const closeOverlay = () => {
     if (!wideQuery.matches) setSidebar(false);
+  };
+  /** null: the new-conversation slot (a picked issue stays). */
+  const open = (id: string | null) => {
+    go({ type: "open", id });
+    closeOverlay();
+  };
+  /** New-conversation button / shortcut: always a blank slot, also from the issue slot or an issue panel. */
+  const openNew = () => {
+    console.debug(`new conversation (from ${route ?? (issue ? `issue ${issue.repo}#${issue.number}` : "slot")})`);
+    go({ type: "new" });
+    closeOverlay();
+    requestAnimationFrame(() => chat.current?.focus());
   };
   /** Like a new conversation, with the issue as context; the composer gets the focus. */
   const openIssue = (ref: IssueRef) => {
-    open(null);
-    setIssue(ref);
+    go({ type: "issue", ref });
+    closeOverlay();
     requestAnimationFrame(() => chat.current?.focus());
   };
   useEffect(() => {
     if (hashId() !== route) history.pushState(null, "", route ? `#${encodeURIComponent(route)}` : location.pathname + location.search);
   }, [route]);
   useEffect(() => {
-    const onHash = () => setRoute(hashId());
+    const onHash = () => go({ type: "open", id: hashId() });
     addEventListener("hashchange", onHash);
     addEventListener("popstate", onHash);
     return () => (removeEventListener("hashchange", onHash), removeEventListener("popstate", onHash));
@@ -117,14 +124,14 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
         // In a conversation started from an issue, Ctrl+Shift+1 is that issue (the sidebar's #1 is a click away).
         if (n === 1 && conv?.issue) {
           console.debug(`issue panel ${issueView === openId ? "closed" : "opened"} for ${openId}`);
-          return setIssueView((v) => (v === openId ? null : openId));
+          return go({ type: "issue-view", id: issueView === openId ? null : openId });
         }
         const i = issues.flatMap((r) => r.issues).find((x) => x.k === n);
         if (i) openIssue(i.ref);
         return;
       }
       case "new":
-        return open(null);
+        return openNew();
       case "next":
       case "prev": {
         const c = order[at < 0 ? 0 : at + (action === "next" ? 1 : -1)];
@@ -138,7 +145,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
         return chat.current?.rename();
       case "close":
         if (help) return setHelp(false);
-        if (issueView === openId) return setIssueView(null);
+        if (issueView === openId) return go({ type: "issue-view", id: null });
         return false; // popovers, rename field, search handle their own Esc
       case "abort":
         // always consumed (Firefox would open its History menu), also when there's nothing to stop
@@ -183,7 +190,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
             link={link}
             openId={openId}
             onOpen={open}
-            onNew={() => open(null)}
+            onNew={openNew}
             onArchive={(id, archived) => send({ type: "archive", id, archived })}
             onHelp={() => setHelp(true)}
             todos={todos}
@@ -206,14 +213,14 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
           jump={jump?.id === openId ? jump : null}
           onDraft={setDraftEmpty}
           onToggleSidebar={() => setSidebar((x) => !x)}
-          onSent={() => !route && setRoute(openId)}
-          onNew={() => open(null)}
+          onSent={() => go({ type: "sent", id: openId })}
+          onNew={openNew}
           // overlay sidebar (narrow screens) covers the composer the files went into
           onDropped={() => !wideQuery.matches && setSidebar(false)}
           issue={!route && issue ? { ref: issue, ...issueState } : null}
-          onIssueRemove={() => setIssue(null)}
+          onIssueRemove={() => go({ type: "issue-remove" })}
           issueView={issueView === openId && !!conv?.issue}
-          onIssueView={(on) => setIssueView(on ? openId : null)}
+          onIssueView={(on) => go({ type: "issue-view", id: on ? openId : null })}
         />
       </div>
 
