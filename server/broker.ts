@@ -1945,10 +1945,9 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
 
     case "archive":
       console.log(`broker: ${m.archived ? "archive" : "unarchive"} ${m.id} (${ws.data.ua})`);
-      if (m.archived) {
-        state.archived[m.id] = new Date().toISOString();
-        cancelResume(m.id); // archived = done: held messages dropped
-      } else delete state.archived[m.id];
+      // Held/outbox/scheduled messages survive: the thread stays surfaced (waiting badge) until sent + read.
+      if (m.archived) state.archived[m.id] = new Date().toISOString();
+      else delete state.archived[m.id];
       save();
       return broadcastList();
 
