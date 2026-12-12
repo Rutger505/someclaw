@@ -19,10 +19,11 @@ import { AttachmentChip } from "./Attachments";
 import { editDraft, editDraftElsewhere, getDraft, onDraft } from "../lib/drafts";
 import type { IssueState } from "../lib/todos";
 import { issueSummary, withIssue, type IssueRef } from "../../shared/todos";
-import { IssuePanel, IssueView, MessageIssue } from "./Issue";
+import { IssuePanel, IssueView, MessageIssue, type ScrollHandle } from "./Issue";
+import { useKeyScroll, type ScrollAction } from "../lib/scroll";
 
 /** stop: stops the running turn (ZeroClaw pauses its outbox: the messages after it wait). */
-export type ChatHandle = { focus: () => void; rename: () => void; stop: () => void };
+export type ChatHandle = { focus: () => void; rename: () => void; stop: () => void; scroll: (action: ScrollAction, repeat: boolean) => boolean };
 
 type Props = {
   id: string;
@@ -82,8 +83,12 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const historyLen = snap?.id === id ? snap.history.length : 0;
   /** Channel thread (WhatsApp): messages go into it, replies stay here (zeroclaw-patches 0016). */
   const channel = conv?.channel ?? null;
+  const scrollLog = useKeyScroll(log, stick);
+  const issuePanel = useRef<ScrollHandle>(null);
 
   useImperativeHandle(ref, () => ({
+    // the issue panel covers the messages while open: the keys scroll what's visible
+    scroll: (action, repeat) => issuePanel.current?.scroll(action, repeat) ?? scrollLog(action, repeat),
     stop,
     focus: () => input.current?.focus(true),
     rename: () => conv && setRenaming(conv.name ?? ""),
@@ -407,7 +412,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             )}
           </div>
         </div>
-        {issueView && conv?.issue && <IssuePanel issue={conv.issue} column={COLUMN} />}
+        {issueView && conv?.issue && <IssuePanel ref={issuePanel} issue={conv.issue} column={COLUMN} />}
       </div>
 
       <form

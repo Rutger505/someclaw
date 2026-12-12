@@ -1,11 +1,14 @@
 // GitHub-like issue page (title, state, timeline of body + comments, labels/assignees column) for the new-conversation
 // slot, the user message a conversation started with and a conversation's issue panel (Ctrl+Shift+1). Body and comments render with the assistant's Markdown.
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { CircleCheck, CircleDot, CircleSlash, ExternalLink, Loader, RotateCcw, X } from "lucide-react";
 import type { IssueDetail, IssueMark, IssueRef, TodoLabel } from "../../shared/todos";
 import { ago, when } from "../lib/time";
 import { useIssue, useIssueState, type IssueState } from "../lib/todos";
 import { Markdown } from "./Markdown";
+import { useKeyScroll, type ScrollAction } from "../lib/scroll";
+
+export type ScrollHandle = { scroll: (action: ScrollAction, repeat: boolean) => boolean };
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
@@ -182,11 +185,13 @@ export function MessageIssue({ mark }: { mark: IssueMark }) {
  * The issue a conversation was started from, over its messages (Ctrl+Shift+1 / header button). Opens at the bottom (the
  * newest comments) and stays there while the fresh copy and markdown load, until scrolled up.
  */
-export function IssuePanel({ issue, column }: { issue: IssueRef; column: string }) {
+export function IssuePanel({ issue, column, ref }: { issue: IssueRef; column: string; ref?: Ref<ScrollHandle> }) {
   const state = useIssue(issue);
   const box = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const scroll = useKeyScroll(box, stick);
+  useImperativeHandle(ref, () => ({ scroll }), [scroll]);
   useLayoutEffect(() => {
     if (box.current) box.current.scrollTop = box.current.scrollHeight;
   }, []);
