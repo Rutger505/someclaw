@@ -8,6 +8,17 @@ import { issueSummary } from "../shared/todos";
 export const TITLE_PREFIX = "someclaw-title-";
 const TITLE_AGENT = process.env.SOMECLAW_TITLE_AGENT ?? "titler";
 
+// Haiku drifted into Dutch titles, "Someclaw: X en Y" prefixes and "Dutch user: ..." descriptions; spelled out + examples.
+const TITLE_RULES = [
+  "Rules:",
+  "- Always English, even when the chat is in Dutch or another language.",
+  "- 2-6 words, Title Case, naming the task or topic itself (e.g. \"Fix Outbox Retry Bug\", \"English Titler Prompt\", \"Book December Bank Export\").",
+  "- One topic: the main one. No lists joined with \"and\"/\"en\".",
+  "- No prefixes or labels (no \"Someclaw:\", \"Chat:\", \"Title:\"), never describe the user or the language (no \"Dutch user ...\", \"User asks ...\").",
+  "- No quotes, emojis or trailing punctuation.",
+  "Reply with only the title.",
+].join("\n");
+
 function ask(token: string, sessionId: string, prompt: string): Promise<GatewayEvent> {
   return new Promise((resolve, reject) => {
     const sock = chatSocket(token, sessionId, { agent: TITLE_AGENT });
@@ -42,8 +53,9 @@ export async function generateTitle(token: string, id: string, history: HistoryM
   const max = recent ? 600 : 1500;
   const prompt = [
     recent
-      ? "Write a title for what this chat is currently about (latest messages below): 2-6 words, same language as the user, no quotes, no trailing punctuation. Reply with only the title."
-      : "Write a title for this chat: 2-6 words, same language as the user, no quotes, no trailing punctuation. Reply with only the title.",
+      ? "Write a title for what this chat is currently about (latest messages below)."
+      : "Write a title for this chat.",
+    TITLE_RULES,
     "",
     ...picked.map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${(m.role === "user" ? issueSummary(stripDatePrefix(m.content)) : m.content).slice(0, max)}`),
   ].join("\n");
