@@ -114,7 +114,7 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
   return (
     <nav className="flex h-full w-68 shrink-0 flex-col border-r border-line bg-surface">
       <div className="flex h-14 items-center gap-2.5 px-4">
-        <img src="/icon.svg" alt="" className="size-7 rounded-md ring-1 ring-accent-dim" />
+        <img src="/icon-192.png" alt="" className="size-7 rounded-md ring-1 ring-accent-dim" />
         <span className="font-semibold tracking-tight">Rocky</span>
         <span
           title={`broker ${link}`}
