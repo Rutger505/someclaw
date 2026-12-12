@@ -618,7 +618,11 @@ function useCacheWarning(items: Item[], snap: Snapshot | null, channel: string |
   const text = state.tokens !== undefined ? `Cache expired, this sends ~${tok(state.tokens)} uncached tokens` : "Cache expired, this sends the whole context uncached";
   const title = [
     `Last model call ${new Date(state.expires - ttl.secs * 1000).toLocaleString()}; cache lived ${dur(ttl.secs * 1000)} (${ttl.note}).`,
-    state.tokens !== undefined ? `~${state.tokens.toLocaleString()} tokens: input of the last model call.` : "Token count unknown: last turn predates last_input_tokens.",
+    state.tokens === undefined
+      ? "Token count unknown: last turn predates last_input_tokens."
+      : state.basis === "first"
+        ? `~${state.tokens.toLocaleString()} tokens: input of the last turn's first model call + its reply (~4 chars/token).`
+        : `~${state.tokens.toLocaleString()} tokens: input of the last model call (counts that turn's tool output too: overestimate).`,
   ].join("\n");
   return { text, title };
 }
@@ -838,7 +842,8 @@ function TurnInfo({ t }: { t: TurnModel }) {
     `Model: ${t.provider} · ${t.model}`,
     t.input !== undefined && `Input: ${t.input.toLocaleString()} tokens, summed over every model call this turn${t.cached !== undefined ? ` (${t.cached.toLocaleString()} cached)` : ""}`,
     t.written !== undefined && `Cache writes: ${t.written.toLocaleString()} tokens written to the prompt cache this turn`,
-    t.last !== undefined && `Last model call: ${t.last.toLocaleString()} input tokens (what the next turn re-sends)`,
+    t.first !== undefined && `First model call: ${t.first.toLocaleString()} input tokens (+ the reply = what the next turn re-sends)`,
+    t.last !== undefined && `Last model call: ${t.last.toLocaleString()} input tokens (incl. this turn's tool output)`,
     t.output !== undefined && `Output: ${t.output.toLocaleString()} tokens`,
     (t.subInput !== undefined || t.subOutput !== undefined) && `Of which subagents: ${(t.subInput ?? 0).toLocaleString()} in · ${(t.subOutput ?? 0).toLocaleString()} out`,
     t.ms !== undefined && `Turn took ${dur(t.ms)} (send to done)`,

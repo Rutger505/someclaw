@@ -26,7 +26,12 @@ describe("cacheState", () => {
       { kind: "agent", text: "yo", at: 1, sent, turn },
       { kind: "user", text: "next", at: 2 },
     ];
-    expect(cacheState(items, [older, turn], 3600)).toEqual({ expires: at + 3_600_000, tokens: 130_000 });
+    expect(cacheState(items, [older, turn], 3600)).toEqual({ expires: at + 3_600_000, tokens: 130_000, basis: "last" });
+  });
+  test("first call known: first + reply, not the tool-heavy last call", () => {
+    const turn = { at: 1, provider: "anthropic.opus", model: "m", last: 79_000, first: 20_000 };
+    const items: Item[] = [{ kind: "agent", text: "x".repeat(400), at: 1, sent, turn }];
+    expect(cacheState(items, [turn], 300)).toEqual({ expires: at + 300_000, tokens: 20_100, basis: "first" });
   });
   test("running turn: cache warm, no state", () => {
     const items: Item[] = [{ kind: "agent", text: "old", at: 1, sent }, { kind: "user", text: "go", sent }, { kind: "agent", text: "stream", live: true }];
@@ -44,7 +49,7 @@ describe("cacheState", () => {
       { at: 3, provider: "p", model: "m", last: 30 },
       { at: 4, provider: "p", model: "m" },
     ];
-    expect(cacheState(items, turns, 300)).toEqual({ expires: at + 300_000, tokens: 30 });
+    expect(cacheState(items, turns, 300)).toEqual({ expires: at + 300_000, tokens: 30, basis: "last" });
   });
   test("old turns without last: no token estimate", () => {
     const items: Item[] = [{ kind: "agent", text: "x", at: 1, sent, turn: { at: 1, provider: "p", model: "m", input: 5 } }];
