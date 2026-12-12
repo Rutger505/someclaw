@@ -6,7 +6,7 @@ import { appendTools, appendTurn, readTools, readTurns, save, state, truncateToo
 import { generateTitle, TITLE_PREFIX } from "./title";
 import { onUsage, pollUsage, startUsagePoller, usage } from "./usage";
 import { anthropic, holdFor, parseLimits, parseParked, type Hold } from "../shared/limits";
-import { migrateLegacy, outboxBusy, outboxClient, OutboxError, RESUME_MARGIN_MS, routeMissing, toUi, unixSecs, type GwOutbox } from "./outbox";
+import { migrateLegacy, outboxBusy, outboxClient, OutboxError, RESUME_MARGIN_MS, retargetItems, routeMissing, toUi, unixSecs, type GwOutbox, type RunAs } from "./outbox";
 import { search } from "./search";
 import { joinMessages, previewText } from "../shared/attachments";
 import { issueSummary, messageIssue } from "../shared/todos";
@@ -403,13 +403,19 @@ function record(c: Conv, event: GatewayEvent) {
   if (!c.replay) emit(c.id, event);
 }
 
+/** model_provider of a conversation's turns ("" = rocky's default): its /ws/chat socket and its outbox items. Channel
+ * conversations run on the channel's model (model_provider ignored there). */
+const modelOf = (id: string) => (channelOf(id) ? "" : (state.models[id] ?? ""));
+
+/** Who runs a conversation's outbox items (ZeroClaw doesn't remember its model): web = rocky + modelOf, channel none. */
+const runAs = (id: string): RunAs => (channelOf(id) ? null : { agent: AGENT, model: modelOf(id) });
+
 /** Gateway socket of a conversation. The model is fixed per socket: a changed choice reopens it between turns. */
 function upstream(c: Conv): Promise<WebSocket> {
   clearTimeout(c.idleTimer);
   const ch = session(c.id)?.channel_id;
   if (ch) c.channel = ch;
-  // channel conversations run on the channel's model (model_provider ignored there)
-  const model = c.channel ? "" : (state.models[c.id] ?? "");
+  const model = modelOf(c.id);
   if (c.upReady && c.upModel !== model && c.status !== "running") dropUpstream(c, "model changed");
   if (c.upReady) return c.upReady;
   if (!state.token) return Promise.reject(new Error("no gateway token: open someclaw in a browser and pair"));
@@ -1448,7 +1454,7 @@ async function refreshOutboxes() {
 /** Persisted holds/outbox/scheduled of older someclaw -> ZeroClaw's outbox (server/outbox.ts migrateLegacy). */
 async function migrate() {
   migratedAt = Date.now();
-  const r = await migrateLegacy(state, gwOutbox);
+  const r = await migrateLegacy(state, gwOutbox, runAs);
   save();
   migrateError = r.missing ? "gateway has no outbox routes yet, ZeroClaw before zeroclaw-patches 0024" : r.error;
   if (r.migrated || r.kept) console.log(`broker: outbox migration: ${r.migrated} message(s) moved into ZeroClaw's outbox, ${r.kept} kept in state${r.kept ? " (retried every minute)" : ""}`);
@@ -1493,7 +1499,7 @@ function startOutboxTurn(c: Conv, text: string | null, what: string) {
 /** New outbox item (sendAt: unix seconds, null = when the session is free). False: refused (fail got the error). */
 async function outboxAdd(id: string, text: string, sendAt: number | null, why: string, fail: Fail): Promise<boolean> {
   try {
-    const item = await gwOutbox.enqueue(id, text, sendAt);
+    const item = await gwOutbox.enqueue(id, text, sendAt, runAs(id));
     itemText.set(item.id, text);
     noteFirst(id, text);
     console.log(`broker: ${id}: ${why}: item ${item.id} into ZeroClaw's outbox${sendAt !== null ? `, send_at ${new Date(sendAt * 1000).toISOString()}` : ""}`);
@@ -1503,6 +1509,16 @@ async function outboxAdd(id: string, text: string, sendAt: number | null, why: s
     console.error(`broker: ${id}: ${why}: outbox enqueue failed (${e instanceof OutboxError ? `${e.status} ${e.code}` : msg(e)})`);
     fail(msg(e));
     return false;
+  }
+}
+
+/** Model choice changed: queued + scheduled items follow it (fresh copy first, the cache may lag). */
+async function retargetOutbox(id: string) {
+  try {
+    const o = await gwOutbox.get(id);
+    if (await retargetItems(id, o.items, modelOf(id), gwOutbox)) void syncOutbox(id);
+  } catch (e) {
+    console.warn(`broker: ${id}: outbox items not moved to the new model: ${msg(e)}`);
   }
 }
 
@@ -1934,6 +1950,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       // Idle: reopen now-ish (next turn). Running: the turn keeps its model, upstream() reopens before the next one.
       const c = convs.get(m.id);
       if (c?.up && c.status !== "running") dropUpstream(c, "model changed");
+      if (outboxes.get(m.id)?.items.length) void retargetOutbox(m.id);
       return pushSnapshot(m.id);
     }
 

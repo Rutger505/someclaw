@@ -11,7 +11,7 @@ Custom ZeroClaw web UI, always agent `rocky`. Architecture, install, deploy inte
 - **Not a full replacement**: anything unbuilt links to the official dashboard.
 - **Composer** is a contenteditable (`src/components/Editor.tsx`), never back to a textarea: Firefox Android only gives keyboard/Gboard image paste to contenteditable.
 - **Back must stay instant**: any new WebSocket/EventSource/long request registers with `src/lib/away.ts` (closes on leave, reopens on back; Firefox keeps pages with open or still-closing connections out of the back/forward cache). Page loads show the IndexedDB cache (`src/lib/cache.ts`) until the broker's fresh data arrives.
-- **Outbox = ZeroClaw's** (zeroclaw-patches 0024, `server/outbox.ts`): queued, held at a full window, scheduled, handoffs while busy all go there; one turn per message, never joined (a turn's tool context grows, tokens matter). someclaw never sends them itself. Only join: Enter at a rate-limit hold appends to the last outbox item (`PATCH`); Ctrl+Enter (`enqueue`) and handoffs stay separate.
+- **Outbox = ZeroClaw's** (zeroclaw-patches 0024, `server/outbox.ts`): queued, held at a full window, scheduled, handoffs while busy all go there; one turn per message, never joined (a turn's tool context grows, tokens matter). someclaw never sends them itself. Only join: Enter at a rate-limit hold appends to the last outbox item (`PATCH`); Ctrl+Enter (`enqueue`) and handoffs stay separate. Web items always carry `agent` + the conversation's `model_provider` (ZeroClaw doesn't remember it); channel items never.
 - **Gateway API** changes between ZeroClaw releases: check `/api/openapi.json` of the running gateway (`curl -s 127.0.0.1:42617/api/openapi.json`), not memory.
 
 ## Develop

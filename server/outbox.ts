@@ -3,7 +3,8 @@
 // only mirrors it (REST + `outbox` frames) and maps it to the browser protocol; it never sends outbox items itself.
 import type { LegacyOutbox, LegacyScheduled, Outbox, Resume, Scheduled, UsageWindow } from "../shared/protocol";
 
-export type GwOutboxItem = { id: string; content: string; send_at: number | null; source: string; created_at: number };
+/** model_provider: provider ref the item's turn runs on, null = the agent's default (channel sessions: the channel's). */
+export type GwOutboxItem = { id: string; content: string; send_at: number | null; source: string; created_at: number; model_provider: string | null };
 export type GwOutbox = { session_id: string; paused: boolean; paused_error: string | null; paused_at: number | null; items: GwOutboxItem[] };
 export type GwOutboxSummary = { session_id: string; paused: boolean; paused_error: string | null; paused_at: number | null; count: number; next_send_at: number | null };
 
@@ -38,6 +39,22 @@ export function outboxError(method: string, path: string, status: number, body: 
 
 const enc = encodeURIComponent;
 
+/** Who runs an item's turn. ZeroClaw doesn't remember a conversation's model, so every item carries it. Web sessions:
+ * the agent + the conversation's model ("" = agent default, field omitted), the same value its /ws/chat socket gets;
+ * channel sessions: null (they run on the channel's model, neither field sent). */
+export type RunAs = { agent: string; model: string } | null;
+
+/** POST body of a new outbox item. */
+export function enqueueBody(content: string, sendAt: number | null, runAs: RunAs): Record<string, unknown> {
+  const body: Record<string, unknown> = { content };
+  if (sendAt !== null) body.send_at = sendAt;
+  if (runAs) {
+    body.agent = runAs.agent;
+    if (runAs.model) body.model_provider = runAs.model;
+  }
+  return body;
+}
+
 export type OutboxClient = ReturnType<typeof outboxClient>;
 
 /** REST client for the outbox routes. session id = the id the broker addresses /api/sessions/{id} with (gateway
@@ -60,13 +77,31 @@ export function outboxClient(base: string, token: () => string | null, fetchFn: 
   return {
     list: () => call<{ sessions: GwOutboxSummary[] }>("GET", "/api/outbox").then((r) => r.sessions ?? []),
     get: (id: string) => call<GwOutbox>("GET", box(id)),
-    /** send_at: unix seconds; null/absent = when the session is free. */
-    enqueue: (id: string, content: string, sendAt: number | null = null) => call<GwOutboxItem>("POST", box(id), sendAt === null ? { content } : { content, send_at: sendAt }),
-    /** send_at null = send when free; absent = unchanged. */
-    patch: (id: string, item: string, p: { content?: string; send_at?: number | null }) => call<GwOutboxItem>("PATCH", `${box(id)}/${enc(item)}`, p),
+    /** send_at: unix seconds; null = when the session is free. A new web session id is created by this POST. */
+    enqueue: (id: string, content: string, sendAt: number | null, runAs: RunAs) => call<GwOutboxItem>("POST", box(id), enqueueBody(content, sendAt, runAs)),
+    /** send_at null = send when free; model_provider null = agent default; absent = unchanged. */
+    patch: (id: string, item: string, p: { content?: string; send_at?: number | null; model_provider?: string | null }) => call<GwOutboxItem>("PATCH", `${box(id)}/${enc(item)}`, p),
     remove: (id: string, item: string) => call<null>("DELETE", `${box(id)}/${enc(item)}`),
     resume: (id: string) => call<GwOutbox>("POST", `${box(id)}/resume`),
   };
+}
+
+/** Conversation's model changed: every queued item follows it (PATCH model_provider; model "" = agent default).
+ * Returns how many were updated; a failed one is logged and skipped. Never logs content. */
+export async function retargetItems(id: string, items: Pick<GwOutboxItem, "id" | "model_provider">[], model: string, client: Pick<OutboxClient, "patch">, log: Pick<Console, "log" | "warn"> = console): Promise<number> {
+  const want = model || null;
+  let n = 0;
+  for (const i of items) {
+    if ((i.model_provider ?? null) === want) continue;
+    try {
+      await client.patch(id, i.id, { model_provider: want });
+      n++;
+    } catch (e) {
+      log.warn(`broker: ${id}: outbox item ${i.id} kept model ${i.model_provider ?? "default"}, PATCH to ${want ?? "default"} failed (${e instanceof OutboxError ? `${e.status} ${e.code}` : String(e)})`);
+    }
+  }
+  if (items.length) log.log(`broker: ${id}: ${n} of ${items.length} outbox item(s) moved to model ${want ?? "default"}`);
+  return n;
 }
 
 /** Unix seconds for a send time. */
@@ -107,9 +142,10 @@ export type MigrateResult = { migrated: number; kept: number; missing: boolean; 
  * Persisted messages of older someclaw (its own outbox, scheduled sends, rate-limit holds) -> ZeroClaw's outbox, in
  * order per session: holds first (they were due first), then the outbox, then scheduled ones (with send_at). Each is
  * removed from `legacy` only after the gateway took it (201); a failure keeps it and the rest of that session (order).
- * Gateway without the routes: everything stays, missing = true (retried later). Mutates `legacy`; never logs content.
+ * Gateway without the routes: everything stays, missing = true (retried later). runAs: the conversation's current
+ * model. Mutates `legacy`; never logs content.
  */
-export async function migrateLegacy(legacy: Legacy, client: Pick<OutboxClient, "enqueue">, log: Pick<Console, "log" | "warn" | "error"> = console, now = Date.now()): Promise<MigrateResult> {
+export async function migrateLegacy(legacy: Legacy, client: Pick<OutboxClient, "enqueue">, runAs: (id: string) => RunAs, log: Pick<Console, "log" | "warn" | "error"> = console, now = Date.now()): Promise<MigrateResult> {
   const r: MigrateResult = { migrated: 0, kept: 0, missing: false, error: null };
   const ids = [...new Set([...Object.keys(legacy.resume), ...Object.keys(legacy.outbox), ...Object.keys(legacy.scheduled)])];
   for (const id of ids) prune(legacy, id);
@@ -128,7 +164,7 @@ export async function migrateLegacy(legacy: Legacy, client: Pick<OutboxClient, "
     ];
     for (const [i, e] of entries.entries()) {
       try {
-        const item = await client.enqueue(id, e.text, e.sendAt);
+        const item = await client.enqueue(id, e.text, e.sendAt, runAs(id));
         e.drop();
         r.migrated++;
         log.log(`broker: ${id}: migrated ${e.kind} message into ZeroClaw's outbox (item ${item?.id ?? "?"}${e.sendAt !== null ? `, send_at ${new Date(e.sendAt * 1000).toISOString()}` : ""})`);
