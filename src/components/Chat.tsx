@@ -8,6 +8,7 @@ import { stamp, until, when } from "../lib/time";
 import type { Snapshot } from "../lib/broker";
 import { uploadFile } from "../lib/gateway";
 import { buildItems, type Item } from "../lib/items";
+import { outboxItemLabel, outboxWait } from "../lib/outbox";
 import { Markdown } from "./Markdown";
 import { convTitle, IconButton, StatusIcon } from "./Sidebar";
 import { Plan, ToolGroup } from "./Tools";
@@ -379,6 +380,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
               <OutboxList
                 outbox={conv.outbox}
                 running={running}
+                full={full || null}
                 onNow={() => send({ type: "flush", id })}
                 onCancel={() => {
                   restore(conv.outbox?.items.map((q) => q.text) ?? []);
@@ -1039,13 +1041,31 @@ function HeldBubble({ label, text, tone, onEdit, now }: { label: React.ReactNode
 }
 
 /** ZeroClaw's outbox items without a time: it sends them one turn each once the conversation is free (and its provider
- * isn't rate limited). held: paused after a failed/stopped turn, Resume sends on. */
-function OutboxList({ outbox, running, onNow, onCancel, onEdit }: { outbox: Outbox; running: boolean; onNow: () => void; onCancel: () => void; onEdit: (item: Outbox["items"][number]) => void }) {
+ * isn't rate limited). held: paused after a failed/stopped turn, Resume sends on. full: the provider's current hold:
+ * idle, they wait for its reset (labeled held, never "next": there's no turn they'd follow). */
+function OutboxList({ outbox, running, full, onNow, onCancel, onEdit }: { outbox: Outbox; running: boolean; full: { label: string; at: string } | null; onNow: () => void; onCancel: () => void; onEdit: (item: Outbox["items"][number]) => void }) {
   const n = outbox.items.length;
+  const wait = outboxWait(outbox, running, full);
   return (
     <div className="flex flex-col gap-2">
       {outbox.items.map((q, i) => (
-        <HeldBubble key={q.id} tone="muted" label={<><ListOrdered size={12} /> {i === 0 ? "next" : `#${i + 1}`} · own turn{q.source === "steer" ? " · late steer" : ""}</>} text={q.text} onEdit={() => onEdit(q)} />
+        <HeldBubble
+          key={q.id}
+          tone={wait.kind === "limit" ? "info" : "muted"}
+          label={
+            wait.kind === "limit" ? (
+              <span title={new Date(wait.at).toLocaleString()} className="flex items-center gap-1">
+                <Clock size={12} /> {outboxItemLabel(i, q.source, wait)} · until {when(wait.at)} · {until(wait.at)}
+              </span>
+            ) : (
+              <>
+                <ListOrdered size={12} /> {outboxItemLabel(i, q.source, wait)}
+              </>
+            )
+          }
+          text={q.text}
+          onEdit={() => onEdit(q)}
+        />
       ))}
       {outbox.held ? (
         <div className="flex items-center gap-2.5 rounded-xl border border-err/25 bg-err/[0.06] px-3.5 py-2.5 text-sm">
@@ -1063,7 +1083,11 @@ function OutboxList({ outbox, running, onNow, onCancel, onEdit }: { outbox: Outb
             </button>
           )}
         </div>
-      ) : running ? null : (
+      ) : wait.kind === "turn" ? null : wait.kind === "limit" ? (
+        <p className="ml-auto text-xs text-faint">
+          {wait.label} limit full: ZeroClaw sends {n === 1 ? "it" : "them"} once it resets, {when(wait.at)} ({until(wait.at)})
+        </p>
+      ) : (
         <p className="ml-auto text-xs text-faint">ZeroClaw sends {n === 1 ? "it" : "them"} when free (and the provider isn't rate limited)</p>
       )}
     </div>
