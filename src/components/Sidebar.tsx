@@ -114,11 +114,8 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
   return (
     <nav className="flex h-full w-68 shrink-0 flex-col border-r border-line bg-surface">
       <div className="flex h-14 items-center gap-2.5 px-4">
-        <span className="grid size-7 place-items-center rounded-md bg-accent-glow ring-1 ring-accent-dim">
-          <span className="size-2.5 rounded-full bg-accent shadow-[0_0_10px] shadow-accent" />
-        </span>
-        <span className="font-semibold tracking-tight">someclaw</span>
-        <span className="rounded-md bg-elevated px-1.5 py-0.5 text-xs text-fg-2">rocky</span>
+        <img src="/icon.svg" alt="" className="size-7 rounded-md ring-1 ring-accent-dim" />
+        <span className="font-semibold tracking-tight">Rocky</span>
         <span
           title={`broker ${link}`}
           className={`ml-auto size-1.5 rounded-full ${link === "open" ? "bg-ok" : link === "connecting" ? "animate-pulse bg-warn" : "bg-err"}`}

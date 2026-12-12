@@ -97,7 +97,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
     if (wideQuery.matches) localStorage.setItem("sidebar", sidebar ? "1" : "0");
   }, [sidebar]);
   useEffect(() => {
-    document.title = conv ? `${conv.name ?? "someclaw"} · someclaw` : "someclaw";
+    document.title = conv ? `${conv.name ?? "Rocky"} · Rocky` : "Rocky";
   }, [conv?.name]);
 
   useShortcuts((action, e) => {
@@ -266,10 +266,8 @@ function Pair({ onPaired }: { onPaired: () => void }) {
   const [error, setError] = useState("");
   return (
     <div className="flex h-full flex-col items-center justify-center gap-4 overflow-y-auto px-6 py-8 text-center">
-      <span className="grid size-12 place-items-center rounded-xl bg-accent-glow ring-1 ring-accent-dim">
-        <span className="size-4 rounded-full bg-accent shadow-[0_0_16px] shadow-accent" />
-      </span>
-      <p className="text-lg font-medium">Pair someclaw</p>
+      <img src="/icon.svg" alt="" className="size-12 rounded-xl ring-1 ring-accent-dim" />
+      <p className="text-lg font-medium">Pair Rocky</p>
       <form
         className="flex flex-col items-center gap-4"
         onSubmit={(e) => {

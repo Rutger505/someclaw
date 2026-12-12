@@ -1,7 +1,7 @@
 {
-  "name": "someclaw",
-  "short_name": "someclaw",
-  "description": "Chat with rocky (ZeroClaw)",
+  "name": "Rocky",
+  "short_name": "Rocky",
+  "description": "Chat with Rocky (ZeroClaw)",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

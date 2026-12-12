@@ -1,11 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Rocky: flat low-poly rock in the ZeroClaw palette (src/styles.css @theme). Rock stays inside the maskable safe zone. -->
   <defs>
     <radialGradient id="glow">
-      <stop offset="0.35" stop-color="#22d3ee" stop-opacity="0.45"/>
+      <stop offset="0.3" stop-color="#22d3ee" stop-opacity="0.22"/>
       <stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
     </radialGradient>
   </defs>
   <rect width="512" height="512" fill="#1e1e24"/>
-  <circle cx="256" cy="256" r="150" fill="url(#glow)"/>
-  <circle cx="256" cy="256" r="72" fill="#22d3ee"/>
+  <circle cx="256" cy="262" r="190" fill="url(#glow)"/>
+  <ellipse cx="268" cy="364" rx="148" ry="14" fill="#22d3ee" fill-opacity="0.35"/>
+  <g transform="translate(268 262) scale(1.12) translate(-268 -262)" stroke="#1e1e24" stroke-width="5" stroke-linejoin="round">
+    <polygon points="172,236 232,176 318,168 372,214 300,232 220,246" fill="#a1a1aa"/>
+    <polygon points="172,236 232,176 250,204 220,246" fill="#d4d4d8"/>
+    <polygon points="150,330 172,236 220,246 250,352 176,352" fill="#71717a"/>
+    <polygon points="220,246 300,232 388,300 360,350 250,352" fill="#52525b"/>
+    <polygon points="300,232 372,214 388,300" fill="#71717a"/>
+  </g>
 </svg>
