@@ -1091,9 +1091,7 @@ function Thinking() {
 function Empty() {
   return (
     <div className="flex flex-col items-center gap-3 pt-[18vh] text-center">
-      <span className="grid size-12 place-items-center rounded-xl bg-accent-glow ring-1 ring-accent-dim">
-        <span className="size-4 rounded-full bg-accent shadow-[0_0_16px] shadow-accent" />
-      </span>
+      <img src="/rocky-192.png" alt="" className="size-12 rounded-xl ring-1 ring-accent-dim" />
       <p className="text-lg font-medium">What's up?</p>
       <p className="text-sm text-muted">New conversation with rocky</p>
     </div>
