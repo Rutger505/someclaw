@@ -1897,8 +1897,9 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       const t = performance.now();
       try {
         if (!sessions.length) await refresh(); // right after a restart the list isn't loaded yet
+        if (!state.token) throw new Error("no gateway token");
         const ids = new Set(sessions.map((s) => s.session_id));
-        const results = search(m.q, ids);
+        const results = await search(state.token, m.q, ids);
         if (performance.now() - t > 200) console.warn(`broker: search ${JSON.stringify(m.q)} took ${Math.round(performance.now() - t)} ms`);
         return send(ws, { type: "search", seq: m.seq, q: m.q, results, error: null });
       } catch (e) {
