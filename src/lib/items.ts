@@ -19,8 +19,9 @@ export type Item =
   | { kind: "cron"; text: string; cron: CronRun; at: number }
   /** TodoWrite plan (gateway "plan" event); a newer one in the same turn replaces it. */
   | { kind: "plan"; entries: PlanEntry[]; live?: boolean }
-  /** ask_user question of the running turn. outcome: tool result when it closed without an answer (timeout, error). */
-  | { kind: "ask"; requestId: string; question: string; choices: string[]; answer?: string; outcome?: string; open: boolean }
+  /** ask_user question of the running turn. outcome: tool result when it closed without an answer (timeout, error).
+   * deadline: when ZeroClaw gives up waiting (stamped by the broker; timeout "default": frame had no timeout_secs). */
+  | { kind: "ask"; requestId: string; question: string; choices: string[]; answer?: string; outcome?: string; open: boolean; deadline?: string; timeout?: string }
   | { kind: "meta"; text: string; error?: boolean };
 
 /** User message text without its hidden blocks: <issue> (shown as the issue above the message), <handoff>. */
@@ -73,6 +74,7 @@ function addEvent(items: Item[], e: GatewayEvent, live: boolean) {
         question: String(e.question ?? ""),
         choices: Array.isArray(e.choices) ? e.choices.map(String) : [],
         open: live,
+        ...(typeof e.deadline === "string" && { deadline: e.deadline, timeout: String(e.timeout ?? "") }),
       });
       if (last?.kind === "agent") last.live = false;
       break;

@@ -5,8 +5,9 @@ import type { IssueRef } from "./todos";
 // and status survive tab switches, reloads and closed browsers.
 
 /** Raw gateway /ws/chat event (chunk, chunk_reset, message, done, aborted, tool_call, tool_result, error, session_start,
- * ask_user, ...), plus `user` for a message the broker sent (`steer`; `next_turn`: ZeroClaw runs it as its own turn),
- * `ask_user_answered` for an answer it passed on and `notice` for its own remarks (restarts, reattach). Channel turns:
+ * ask_user (the broker stamps `asked_at`/`deadline`/`timeout` on it, server/questions.ts), ...), plus `user` for a
+ * message the broker sent (`steer`; `next_turn`: ZeroClaw runs it as its own turn), `ask_user_answered` for an answer
+ * it passed on and `notice` for its own remarks (restarts, reattach). Channel turns:
  * `user` also for any message steered into them (gateway `steer`/`steer_queued` frames, zeroclaw-patches 0019), with
  * `message_id` (one event per message) and `origin` web|channel; `carried`: queued in the previous turn, shown until
  * its own turn starts. */
@@ -121,6 +122,21 @@ export type Conversation = {
   /** ZeroClaw's outbox of this session, split: items without a time, items with one (oldest first). */
   outbox: Outbox | null;
   scheduled: Scheduled[];
+  /** rocky's ask_user question of the running turn still waiting for an answer (server/questions.ts): sidebar badge,
+   * tab marker, browser notification. Absent in cached lists of older versions. */
+  question?: PendingQuestion | null;
+};
+
+/** Open ask_user question (gateway `ask_user` frame, zeroclaw-patches 0003). deadline = first seen + timeout_secs;
+ * timeout: "gateway" when the frame carried timeout_secs, "default" when it didn't (ask_user's 300 s assumed). */
+export type PendingQuestion = {
+  request_id: string;
+  /** Clipped question text, for the notification. */
+  question: string;
+  asked_at: string;
+  deadline: string;
+  timeout_secs: number;
+  timeout: "gateway" | "default";
 };
 
 /** Legacy: a conversation an older someclaw forked off a channel session (first message carried that thread as
