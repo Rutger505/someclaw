@@ -8,6 +8,7 @@ import { onUsage, pollUsage, startUsagePoller, usage } from "./usage";
 import { anthropic, holdFor, parseLimits, parseParked, type Hold } from "../shared/limits";
 import { migrateLegacy, outboxBusy, outboxClient, OutboxError, RESUME_MARGIN_MS, retargetItems, routeMissing, toUi, unixSecs, type GwOutbox, type RunAs } from "./outbox";
 import { search } from "./search";
+import { ghCommandRan } from "./todos";
 import { openAsk, Questions, questionEvent } from "./questions";
 import { joinMessages, previewText } from "../shared/attachments";
 import { issueSummary, messageIssue } from "../shared/todos";
@@ -561,6 +562,7 @@ function onFrame(c: Conv, m: GatewayEvent) {
   record(c, m);
   if (STEP_TYPES.has(m.type)) {
     c.tools.push(m);
+    shellRan(c, m);
   }
   if (m.type === "done") {
     c.done = m;
@@ -577,6 +579,26 @@ function onFrame(c: Conv, m: GatewayEvent) {
     // ZeroClaw parks 429s itself (rate_limit_wait); a rate-limit error means it gave up (max parks): nothing resent here
     if (rateLimited(m)) console.warn(`broker: ${c.id}: still rate limited after ZeroClaw's waits${c.parked ? ` (${c.parked.provider}, ${c.parked.park}/${c.parked.max_parks})` : ""}, turn failed`);
     void finish(c, "error", error);
+  }
+}
+
+/** A finished shell call (rocky's or a subagent's) goes to the issues list: gh issue writes refresh it (server/todos.ts). */
+function shellRan(c: Conv, m: GatewayEvent) {
+  const sub = m.type === "subagent_event" ? (m.event as GatewayEvent) : null;
+  const r = sub ?? m;
+  if (r.type !== "tool_result" || r.name !== "shell") return;
+  const isCall = (e: GatewayEvent) => e.type === "tool_call" && e.id === r.id;
+  const call = sub
+    ? (c.tools.find((e) => e.type === "subagent_event" && e.parent_call_id === m.parent_call_id && isCall(e.event as GatewayEvent))?.event as GatewayEvent | undefined)
+    : c.tools.find(isCall);
+  let args = call?.args;
+  if (typeof args === "string") try { args = JSON.parse(args); } catch {}
+  const command = (args as { command?: unknown } | undefined)?.command;
+  if (typeof command !== "string") return;
+  try {
+    ghCommandRan(command, typeof r.output === "string" ? r.output : JSON.stringify(r.output ?? ""));
+  } catch (e) {
+    console.warn(`broker: ${c.id}: issue write check failed: ${(e as Error).message}`);
   }
 }
 

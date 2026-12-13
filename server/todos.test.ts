@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { dropIssue } from "../shared/todos";
-import { groupIssues, parseIssue, parseStateChange, withoutClosed } from "./todos";
+import { groupIssues, parseIssue, parseStateChange, withOverrides, withoutClosed, type Override } from "./todos";
 
 const hit = (repo: string, number: number, updatedAt: string, extra: Record<string, unknown> = {}) => ({
   repository: { name: repo.split("/")[1], nameWithOwner: repo },
@@ -77,11 +77,11 @@ test("parseStateChange: close (reason defaults to completed), reopen, rejects th
 });
 
 test("withoutClosed: hides issues closed here until they expire", () => {
-  const closed = new Map([["Rutger505/a#1", 1_000], ["Rutger505/a#2", 0]]);
+  const closed = new Map([["rutger505/a#1", 1_000], ["rutger505/a#2", 0]]);
   const raw = [hit("Rutger505/a", 1, "x"), hit("Rutger505/a", 2, "x"), hit("Rutger505/a", 3, "x")];
   const out = withoutClosed(raw, closed, 10 * 60_000 + 500) as typeof raw;
   expect(out.map((r) => r.number)).toEqual([2, 3]);
-  expect([...closed.keys()]).toEqual(["Rutger505/a#1"]);
+  expect([...closed.keys()]).toEqual(["rutger505/a#1"]);
   expect(withoutClosed(raw, new Map())).toBe(raw);
 });
 
@@ -92,4 +92,30 @@ test("dropIssue: removes the issue, empty repos and one from total", () => {
   expect(one.repos.map((r) => r.repo)).toEqual(["Rutger505/b"]);
   expect(dropIssue(one, "Rutger505/b", 2).repos[0]!.issues.map((i) => i.number)).toEqual([3]);
   expect(dropIssue(t, "Rutger505/a", 9)).toBe(t);
+});
+
+const override = (repo: string, number: number, updatedAt: string, at: number, extra: Record<string, unknown> = {}): [string, Override] =>
+  [`${repo.toLowerCase()}#${number}`, { at, hit: hit(repo, number, updatedAt, extra) }];
+
+test("withOverrides: edit replaces an older hit, create is added, caught-up and expired ones dropped", () => {
+  const over = new Map([
+    override("Rutger505/a", 1, "2026-12-13T14:00:00Z", 1_000, { title: "edited" }), // search still has the old title
+    override("Rutger505/a", 5, "2026-12-13T14:00:00Z", 1_000, { title: "new" }), // created, not in search yet
+    override("Rutger505/a", 2, "2026-12-13T13:00:00Z", 1_000, { title: "mine" }), // search caught up
+    override("Rutger505/a", 9, "2026-12-13T14:00:00Z", 0), // expired
+  ]);
+  const raw = [hit("Rutger505/a", 1, "2026-12-13T12:00:00Z"), hit("Rutger505/a", 2, "2026-12-13T13:00:00Z"), hit("Rutger505/a", 3, "2026-12-13T12:00:00Z")];
+  const out = withOverrides(raw, over, 10 * 60_000 + 500) as typeof raw;
+  expect(out.map((r) => [r.number, r.title])).toEqual([[1, "edited"], [2, "t2"], [3, "t3"], [5, "new"]]);
+  expect([...over.keys()]).toEqual(["rutger505/a#1", "rutger505/a#5"]);
+  const t = groupIssues(out);
+  expect(t.total).toBe(4);
+  expect(t.repos[0]!.issues.map((i) => i.number)).toEqual([5, 1, 2, 3]);
+  expect(withOverrides(raw, new Map())).toBe(raw);
+});
+
+test("withOverrides then withoutClosed: closed wins", () => {
+  const over = new Map([override("Rutger505/a", 1, "2026-12-13T14:00:00Z", 1_000)]);
+  const out = withoutClosed(withOverrides([hit("Rutger505/a", 2, "x")], over, 2_000), new Map([["rutger505/a#1", 1_000]]), 2_000) as any[];
+  expect(out.map((r) => r.number)).toEqual([2]);
 });

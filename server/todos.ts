@@ -1,9 +1,12 @@
 // Sidebar issues: open issues across Rutger's repos via `gh search issues` (gh runs authenticated as the service user;
 // PRs are excluded by default). Cached in memory for a minute; ?refresh=1 skips the cache. One issue + comments for a
 // conversation's context: /someclaw/todos/issue (not cached). POST there closes/reopens it (gh issue close/reopen).
-// Titles and bodies are never logged.
+// Kept current without the agent: rocky's own gh issue writes (broker → ghCommandRan, debounced) refetch the list and
+// override the issues they touched until search catches up; a 5 min poll runs while a page listens on /someclaw/events.
+// Every change of the cached list goes out to those pages (onTodos). Titles and bodies are never logged.
 import { dropIssue, type IssueDetail, type IssueStateChange, type Todo, type TodoLabel, type TodoRepo, type Todos } from "../shared/todos";
 import { tokenValid } from "./gateway";
+import { ghIssueWrites, type GhWrite } from "./ghwrites";
 
 const OWNERS = ["Rutger505", "Rutger505-Org"];
 const LIMIT = 300;
@@ -11,6 +14,14 @@ const TIMEOUT_MS = 20_000;
 const TTL_MS = 60_000;
 /** gh search's index lags behind a close: issues closed here stay out of the list this long. */
 const CLOSED_HIDE_MS = 10 * 60_000;
+/** Same lag for created/edited/reopened ones: rocky's gh writes show from gh issue view this long, or until search has them. */
+const OVERRIDE_MS = CLOSED_HIDE_MS;
+/** Quiet time after rocky's last issue write before the list is refetched (several writes in a turn → one refetch). */
+const TRIGGER_DEBOUNCE_MS = 1500;
+/** Background refetch while ≥1 page listens (pushed only when the list changed). */
+const POLL_MS = 5 * 60_000;
+/** Issue refs looked up per triggered refresh (gh issue view each); the rest just wait for search. */
+const MAX_TRIGGER_REFS = 10;
 
 export class GhError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -74,7 +85,7 @@ async function runGh(): Promise<Todos> {
     "--json", "repository,number,title,labels,url,updatedAt,assignees", "--limit", String(LIMIT)], "gh search issues");
   let todos: Todos;
   try {
-    todos = groupIssues(withoutClosed(JSON.parse(out)));
+    todos = groupIssues(withoutClosed(withOverrides(JSON.parse(out))));
   } catch (e) {
     throw new GhError(502, `gh search issues: ${(e as Error).message}`);
   }
@@ -82,9 +93,37 @@ async function runGh(): Promise<Todos> {
   return todos;
 }
 
-/** `repo#n` → when it was closed from here (CLOSED_HIDE_MS). */
+/** `repo#n` (lowercase) → when it was closed from here (CLOSED_HIDE_MS). */
 const closedHere = new Map<string, number>();
-const key = (repo: string, number: number) => `${repo}#${number}`;
+const key = (repo: string, number: number) => `${repo.toLowerCase()}#${number}`;
+
+/** An issue rocky just wrote, as gh issue view has it (search hit shape), shown until search catches up. */
+export type Override = { at: number; hit: { repository: { nameWithOwner: string }; number: number; updatedAt: string } & Record<string, unknown> };
+const overrides = new Map<string, Override>();
+
+/**
+ * Search hits with rocky's recent writes merged in: an override replaces its hit while search's copy is older (by
+ * updatedAt), is added while search doesn't list it, and is dropped once search caught up or after OVERRIDE_MS.
+ */
+export function withOverrides(raw: unknown, over: Map<string, Override> = overrides, now = Date.now()): unknown {
+  for (const [k, o] of over) if (now - o.at > OVERRIDE_MS) over.delete(k);
+  if (!Array.isArray(raw) || !over.size) return raw;
+  const listed = new Set<string>();
+  const merged = raw.map((r: any) => {
+    const k = key(String(r?.repository?.nameWithOwner), Number(r?.number));
+    const o = over.get(k);
+    if (!o) return r;
+    listed.add(k);
+    if (String(r?.updatedAt ?? "") >= o.hit.updatedAt) {
+      console.debug(`todos: search caught up with ${o.hit.repository.nameWithOwner}#${o.hit.number}, override dropped`);
+      over.delete(k);
+      return r;
+    }
+    return o.hit;
+  });
+  for (const [k, o] of over) if (!listed.has(k)) merged.push(o.hit);
+  return merged;
+}
 
 /** Search hits minus the issues closed here recently (search may still list them as open). */
 export function withoutClosed(raw: unknown, closed: Map<string, number> = closedHere, now = Date.now()): unknown {
@@ -96,6 +135,22 @@ export function withoutClosed(raw: unknown, closed: Map<string, number> = closed
 let cache: { at: number; todos: Todos } | null = null;
 let inflight: Promise<Todos> | null = null;
 
+/** Same list apart from when it was fetched. */
+const sameList = (a: Todos, b: Todos) => a.total === b.total && a.truncated === b.truncated && JSON.stringify(a.repos) === JSON.stringify(b.repos);
+
+type Listener = (t: Todos) => void;
+const listeners = new Set<Listener>();
+/** Called with the list whenever the cached one changes (server.ts pushes it over /someclaw/events). */
+export const onTodos = (f: Listener) => (listeners.add(f), () => void listeners.delete(f));
+
+function setCache(todos: Todos, why: string, at = Date.now()) {
+  const changed = !cache || !sameList(cache.todos, todos);
+  cache = { at, todos };
+  if (!changed) return console.debug(`todos: ${why}: list unchanged`);
+  console.debug(`todos: ${why}: list changed, pushing to ${listeners.size} listener(s)`);
+  for (const f of listeners) f(todos);
+}
+
 async function load(refresh: boolean): Promise<Todos> {
   if (!refresh && cache && Date.now() - cache.at < TTL_MS) {
     console.debug(`todos: cache hit (${Math.round((Date.now() - cache.at) / 1000)} s old)`);
@@ -103,9 +158,107 @@ async function load(refresh: boolean): Promise<Todos> {
   }
   // One gh run at a time: a refresh while one runs gets that run's result.
   inflight ??= runGh()
-    .then((todos) => ((cache = { at: Date.now(), todos }), todos))
+    .then((todos) => (setCache(todos, refresh ? "refresh" : "load"), todos))
     .finally(() => (inflight = null));
   return inflight;
+}
+
+/** A fresh gh run even when one is already going (that one may predate the change that asked for this). */
+async function refetch(): Promise<Todos> {
+  await inflight?.catch(() => {});
+  return load(true);
+}
+
+/** OWNERS' spelling of a repo's owner, or null when it isn't one of them (search only covers those). */
+function ownRepo(repo: string): string | null {
+  const [owner, name, ...extra] = repo.split("/");
+  const own = OWNERS.find((o) => o.toLowerCase() === owner?.toLowerCase());
+  return own && name && !extra.length && REPO.test(`${own}/${name}`) ? `${own}/${name}` : null;
+}
+
+const pendingWrites: GhWrite[] = [];
+let triggerTimer: Timer | undefined;
+
+/** The broker saw a finished shell call: issue writes in it refetch the list (debounced) and push it to open pages. */
+export function ghCommandRan(command: string, output: string) {
+  const writes = ghIssueWrites(command, output);
+  if (!writes.length) return;
+  for (const w of writes) console.debug(`todos: trigger gh ${w.action}${w.number ? ` ${w.repo ?? "?"}#${w.number}` : ""}`);
+  pendingWrites.push(...writes);
+  clearTimeout(triggerTimer);
+  triggerTimer = setTimeout(() => void flushWrites(), TRIGGER_DEBOUNCE_MS);
+}
+
+/** Writes that take the issue out of the list; delete/transfer are hidden right away (gh issue view can't confirm them),
+ * the rest go by what gh issue view says (a failed close stays listed). */
+const GONE: ReadonlySet<string> = new Set(["close", "delete", "transfer"]);
+const HIT_FIELDS = "number,title,url,updatedAt,labels,assignees,state";
+
+/** One write's issue into closedHere / overrides (gh issue view for all but close/delete/transfer). */
+async function applyWrite(action: string, repo: string, number: number) {
+  const k = key(repo, number);
+  const ref = `${repo}#${number}`;
+  if (action === "delete" || action === "transfer") {
+    closedHere.set(k, Date.now());
+    overrides.delete(k);
+    return console.debug(`todos: ${ref} ${action}d by rocky, hidden from the list`);
+  }
+  const { out } = await gh(["issue", "view", String(number), "-R", repo, "--json", HIT_FIELDS], `gh issue view ${ref}`);
+  const v = JSON.parse(out);
+  if (typeof v?.number !== "number") throw new Error(`gh issue view ${ref}: expected an issue object with a number`);
+  // the URL has GitHub's spelling of owner/name (the command may not)
+  const canonical = /github\.com\/([^/]+\/[^/]+)\/issues\//.exec(String(v.url ?? ""))?.[1] ?? repo;
+  const ck = key(canonical, number);
+  if (v.state !== "OPEN") {
+    closedHere.set(ck, Date.now());
+    overrides.delete(ck);
+    return console.debug(`todos: ${ref} reads ${v.state} after rocky's ${action}, hidden from the list`);
+  }
+  closedHere.delete(ck);
+  const { state: _, ...hit } = v;
+  overrides.set(ck, { at: Date.now(), hit: { ...hit, updatedAt: String(v.updatedAt ?? ""), repository: { nameWithOwner: canonical } } });
+  console.debug(`todos: ${ref} override set after rocky's ${action}`);
+}
+
+async function flushWrites() {
+  const writes = pendingWrites.splice(0);
+  const refs = new Map<string, { action: string; repo: string; number: number }>();
+  for (const w of writes) {
+    const repo = w.repo && ownRepo(w.repo);
+    if (!repo || !w.number) continue;
+    const prev = refs.get(key(repo, w.number));
+    // a close/delete in the same batch wins over edits/comments
+    if (!prev || GONE.has(w.action) || !GONE.has(prev.action)) refs.set(key(repo, w.number), { action: w.action, repo, number: w.number });
+  }
+  if (refs.size > MAX_TRIGGER_REFS) console.warn(`todos: ${refs.size} issues written in one batch, looking up the first ${MAX_TRIGGER_REFS}`);
+  for (const { action, repo, number } of [...refs.values()].slice(0, MAX_TRIGGER_REFS)) {
+    try {
+      await applyWrite(action, repo, number);
+    } catch (e) {
+      console.warn(`todos: looking up ${repo}#${number} after rocky's ${action} failed, list refetch only: ${(e as Error).message}`);
+    }
+  }
+  try {
+    await refetch();
+  } catch (e) {
+    console.warn(`todos: refetch after rocky's gh write(s) (${writes.length}) failed: ${(e as Error).message}`);
+  }
+}
+
+let pollTimer: Timer | undefined;
+/** Number of pages listening on /someclaw/events: the background poll runs only while there is one. */
+export function setWatchers(n: number) {
+  if (n > 0 && !pollTimer) {
+    console.debug(`todos: ${n} page(s) listening, polling every ${POLL_MS / 60_000} min`);
+    pollTimer = setInterval(() => {
+      if (cache && Date.now() - cache.at < TTL_MS) return console.debug("todos: poll skipped, cache fresh");
+      refetch().catch((e) => console.warn(`todos: background poll failed: ${(e as Error).message}`));
+    }, POLL_MS);
+  } else if (n === 0 && pollTimer) {
+    console.debug("todos: no page listening, poll stopped");
+    clearInterval(pollTimer);
+    pollTimer = undefined;
+  }
 }
 
 const authorized = async (req: Request) => {
@@ -222,7 +375,8 @@ export async function setIssueState(req: Request): Promise<Response> {
     const { ms } = await gh(argv, `gh issue ${state === "closed" ? "close" : "reopen"} ${ref}`);
     if (state === "closed") {
       closedHere.set(key(repo, number), Date.now());
-      if (cache) cache = { ...cache, todos: dropIssue(cache.todos, repo, number) };
+      overrides.delete(key(repo, number));
+      if (cache) setCache(dropIssue(cache.todos, repo, number), `closed ${ref}`, cache.at);
     } else {
       closedHere.delete(key(repo, number));
       cache = null;
