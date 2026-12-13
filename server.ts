@@ -4,7 +4,7 @@ import { readdirSync, watch } from "node:fs";
 import { archive, archivedThreads, authorize, post, websocket, type Client } from "./server/broker";
 import { tokenValid } from "./server/gateway";
 import { download, upload } from "./server/uploads";
-import { issue, setIssueState, todos } from "./server/todos";
+import { issue, onTodos, setIssueState, setWatchers, todos } from "./server/todos";
 import { flush } from "./server/state";
 import * as pairing from "./server/pairing";
 
@@ -14,13 +14,19 @@ const DIST = `${import.meta.dir}/dist`;
 const PUBLIC = new Set(readdirSync(`${import.meta.dir}/public`));
 
 // The version is the hash of dist/index.html: it references the content-hashed bundles, so it changes with any UI change.
-// Open pages listen on /someclaw/events and reload themselves (when idle) once it changes.
+// Open pages listen on /someclaw/events and reload themselves (when idle) once it changes. The same stream carries the
+// sidebar issues (`event: todos`) whenever server/todos.ts's list changes.
 const hashIndex = async () => Bun.hash(await Bun.file(`${DIST}/index.html`).text()).toString(36);
 let version = await hashIndex().catch(() => "none");
 const listeners = new Set<ReadableStreamDefaultController>();
 const send = (c: ReadableStreamDefaultController, chunk: string) => {
-  try { c.enqueue(chunk); } catch { listeners.delete(c); }
+  try { c.enqueue(chunk); } catch { listeners.delete(c); setWatchers(listeners.size); }
 };
+// Sidebar issues changed (rocky's gh writes, the background poll, any refetch): `event: todos` with the Todos JSON.
+onTodos((t) => {
+  const chunk = `event: todos\ndata: ${JSON.stringify(t)}\n\n`;
+  for (const c of listeners) send(c, chunk);
+});
 let debounce: Timer | undefined;
 // Watch the repo dir, not dist/: build.ts swaps dist/ in by rename.
 watch(import.meta.dir, (_, file) => {
@@ -127,8 +133,8 @@ Bun.serve<Client, never>({
       server.timeout(req, 0); // long-lived stream: no idle timeout
       let ctrl: ReadableStreamDefaultController;
       const body = new ReadableStream({
-        start(c) { ctrl = c; listeners.add(c); send(c, `retry: 250\ndata: ${version}\n\n`); },
-        cancel() { listeners.delete(ctrl); },
+        start(c) { ctrl = c; listeners.add(c); setWatchers(listeners.size); send(c, `retry: 250\ndata: ${version}\n\n`); },
+        cancel() { listeners.delete(ctrl); setWatchers(listeners.size); },
       });
       return new Response(body, {
         headers: { "content-type": "text/event-stream", "cache-control": "no-store" },

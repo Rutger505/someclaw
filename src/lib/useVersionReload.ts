@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { onAway } from "./away";
+import { todosPushed } from "./todos";
 
 /** Resolves once the new page and every bundle it references load, so a reload never lands in a restart gap. */
 async function ready() {
@@ -21,7 +22,8 @@ async function ready() {
   }
 }
 
-/** The server pushes the dist version over SSE (on connect and on every build). Reload once it changed and `idle`. */
+/** The server pushes the dist version over SSE (on connect and on every build). Reload once it changed and `idle`.
+ * The same stream carries the sidebar issues (`event: todos`) whenever the server's list changes: handed to useTodos. */
 export function useVersionReload(idle: boolean) {
   const loaded = useRef<string>(null);
   const pending = useRef(false);
@@ -45,6 +47,13 @@ export function useVersionReload(idle: boolean) {
         if (e.data !== loaded.current) pending.current = true;
         if (pending.current && idleRef.current) reload();
       };
+      es.addEventListener("todos", (e) => {
+        try {
+          todosPushed(JSON.parse((e as MessageEvent<string>).data));
+        } catch (err) {
+          console.warn("todos: bad pushed list:", err);
+        }
+      });
       // A reconnect that hits the proxy's 502 mid-restart closes EventSource for good: reopen it ourselves.
       es.onerror = () => {
         if (es.readyState === EventSource.CLOSED) retry = setTimeout(open, 500);
