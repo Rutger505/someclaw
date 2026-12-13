@@ -1,7 +1,7 @@
 // Serves the built UI (dist/), runs the conversation broker on /someclaw/ws (server/broker.ts) and proxies the gateway's
 // REST API on the same origin (the gateway has no CORS; the UI uses it for pairing).
 import { readdirSync, watch } from "node:fs";
-import { authorize, post, websocket, type Client } from "./server/broker";
+import { archive, archivedThreads, authorize, post, websocket, type Client } from "./server/broker";
 import { tokenValid } from "./server/gateway";
 import { download, upload } from "./server/uploads";
 import { issue, setIssueState, todos } from "./server/todos";
@@ -83,6 +83,18 @@ Bun.serve<Client, never>({
       if (typeof body?.text !== "string" || (body.to !== null && typeof body.to !== "string"))
         return Response.json({ error: 'expected {"to": "<id>" | null, "text": "..."}' }, { status: 400 });
       const r = await post(body.to, body.text);
+      return "error" in r ? Response.json({ error: r.error }, { status: r.status }) : Response.json(r);
+    }
+
+    // Archive state for dev-env bin/someclaw-thread (list hides archived threads, archive/unarchive), same token as send.
+    if (url.pathname === "/someclaw/archive" && (req.method === "GET" || req.method === "POST")) {
+      const token = req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
+      if (!(await authorize(token))) return new Response("unauthorized: pair again", { status: 401 });
+      if (req.method === "GET") return Response.json(archivedThreads());
+      const body = (await req.json().catch(() => null)) as { id?: unknown; archived?: unknown } | null;
+      if (typeof body?.id !== "string" || typeof body.archived !== "boolean")
+        return Response.json({ error: 'expected {"id": "<id>", "archived": true | false}' }, { status: 400 });
+      const r = await archive(body.id, body.archived, req.headers.get("user-agent") ?? "?");
       return "error" in r ? Response.json({ error: r.error }, { status: r.status }) : Response.json(r);
     }
 

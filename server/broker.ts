@@ -1818,6 +1818,28 @@ export async function post(to: string | null, text: string): Promise<{ id: strin
   return { id, action };
 }
 
+// Held/outbox/scheduled messages survive: the thread stays surfaced (waiting badge) until sent + read.
+function setArchived(id: string, archived: boolean, who: string) {
+  console.log(`broker: ${archived ? "archive" : "unarchive"} ${id} (${who})`);
+  if (archived) state.archived[id] = new Date().toISOString();
+  else delete state.archived[id];
+  save();
+  broadcastList();
+}
+
+/** POST /someclaw/archive (dev-env bin/someclaw-thread archive/unarchive): the browser's `archive` message over HTTP.
+ * Answers with the broker's state after the change. */
+export async function archive(id: string, archived: boolean, who: string): Promise<{ id: string; archived: boolean } | { error: string; status: number }> {
+  if (!listed) await refresh();
+  if (!listed) return { error: `session list not loaded (${listError})`, status: 503 };
+  if (!session(id) && !convs.has(id)) return { error: `no conversation ${id}`, status: 404 };
+  setArchived(id, archived, who);
+  return { id, archived: id in state.archived };
+}
+
+/** GET /someclaw/archive: archived conversation ids -> archived at (someclaw-thread list hides them). */
+export const archivedThreads = () => ({ archived: { ...state.archived } });
+
 /** fail: refuse `m` (message with a nonce: rejected, the browser gives its text back; else a plain error). */
 async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message: string) => void = (message) => send(ws, { type: "error", message })) {
   if (m.type === "schedule" && m.id === state.fresh && m.text.trim()) rotateFresh();
@@ -1954,12 +1976,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
     }
 
     case "archive":
-      console.log(`broker: ${m.archived ? "archive" : "unarchive"} ${m.id} (${ws.data.ua})`);
-      // Held/outbox/scheduled messages survive: the thread stays surfaced (waiting badge) until sent + read.
-      if (m.archived) state.archived[m.id] = new Date().toISOString();
-      else delete state.archived[m.id];
-      save();
-      return broadcastList();
+      return setArchived(m.id, m.archived, ws.data.ua);
 
     // Reset to here: history after history[keep - 1] is deleted, the model's context included.
     case "reset": {
