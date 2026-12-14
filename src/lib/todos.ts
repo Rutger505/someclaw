@@ -8,6 +8,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { dropIssue, type IssueDetail, type IssueRef, type IssueStateChange, type Todos } from "../../shared/todos";
 import { onAway } from "./away";
 import { cacheGet, cachePut } from "./cache";
+import { useTransient } from "./autodismiss";
 import { getToken, HttpError } from "./gateway";
 
 const KEY = "todos";
@@ -272,7 +273,7 @@ export type IssueStateAction = {
  */
 export function useIssueState(ref: IssueRef, retry: () => void): IssueStateAction {
   const [busy, setBusy] = useState<IssueStateChange["state"] | null>(null);
-  const [error, setError] = useState<Error | null>(null);
+  const [error, setError] = useTransient<Error>("todos");
   const ctrl = useRef<AbortController | null>(null);
   const retryRef = useRef(retry);
   retryRef.current = retry;
