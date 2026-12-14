@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { initialNav, nav, type Nav } from "./nav";
+import { initialNav, nav, normalizeThreadId, routeFromHash, type Nav } from "./nav";
 
 const ref = { repo: "Rutger505/someclaw", number: 7, title: "t", url: "https://github.com/Rutger505/someclaw/issues/7" };
 
@@ -41,4 +41,29 @@ test("nav: issue panel + remove", () => {
   expect(s.issueView).toBe("c1");
   expect(nav(s, { type: "issue-view", id: null }).issueView).toBeNull();
   expect(nav(nav(initialNav(null), { type: "issue", ref }), { type: "issue-remove" }).issue).toBeNull();
+});
+
+test("normalizeThreadId: strips one leading gw_ (gateway session key → session id)", () => {
+  expect(normalizeThreadId("gw_2a1a4133-9c7f-44b9-a2c4-7cfeefa019f6")).toBe("2a1a4133-9c7f-44b9-a2c4-7cfeefa019f6");
+  expect(normalizeThreadId("2a1a4133-9c7f-44b9-a2c4-7cfeefa019f6")).toBe("2a1a4133-9c7f-44b9-a2c4-7cfeefa019f6");
+  expect(normalizeThreadId("gw_gw_abc")).toBe("gw_abc");
+});
+
+test("normalizeThreadId: channel ids untouched", () => {
+  expect(normalizeThreadId("whatsapp_31646548485")).toBe("whatsapp_31646548485");
+  expect(normalizeThreadId("xgw_abc")).toBe("xgw_abc");
+});
+
+test("routeFromHash: bare and gw_ hashes open the same conversation, empty hash the slot", () => {
+  expect(routeFromHash("#abc")).toBe("abc");
+  expect(routeFromHash("#gw_abc")).toBe("abc");
+  expect(routeFromHash("#gw%5Fabc")).toBe("abc");
+  expect(routeFromHash("#gw_")).toBeNull();
+  expect(routeFromHash("")).toBeNull();
+  expect(routeFromHash("#whatsapp_1")).toBe("whatsapp_1");
+});
+
+test("nav: opening via a gw_ hash lands on the already-open conversation (no state change)", () => {
+  const s: Nav = { route: "abc", issue: null, issueView: null };
+  expect(nav(s, { type: "open", id: routeFromHash("#gw_abc") })).toBe(s);
 });
