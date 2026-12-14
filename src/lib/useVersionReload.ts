@@ -1,6 +1,5 @@
 import { useEffect, useRef } from "react";
-import { onAway } from "./away";
-import { todosPushed } from "./todos";
+import { useServerVersion } from "./pushed";
 
 /** Resolves once the new page and every bundle it references load, so a reload never lands in a restart gap. */
 async function ready() {
@@ -22,9 +21,11 @@ async function ready() {
   }
 }
 
-/** The server pushes the dist version over SSE (on connect and on every build). Reload once it changed and `idle`.
- * The same stream carries the sidebar issues (`event: todos`) whenever the server's list changes: handed to useTodos. */
+/** The server sends its build version over /someclaw/ws (`hello` on every connect, `version` on every build; src/lib/
+ * pushed.ts). The page's own is the first real one it got ("none" = no dist/ yet: ignored); reload once it changed and
+ * `idle`. */
 export function useVersionReload(idle: boolean) {
+  const version = useServerVersion();
   const loaded = useRef<string>(null);
   const pending = useRef(false);
   const reloading = useRef(false);
@@ -34,40 +35,19 @@ export function useVersionReload(idle: boolean) {
   const reload = () => {
     if (reloading.current) return;
     reloading.current = true;
+    console.info("version: new build, reloading once it's served");
     ready().then(() => (idleRef.current ? location.reload() : (reloading.current = false)));
   };
 
   useEffect(() => {
-    let es: EventSource;
-    let retry: Timer | undefined;
-    const open = () => {
-      es = new EventSource("/someclaw/events");
-      es.onmessage = (e) => {
-        loaded.current ??= e.data;
-        if (e.data !== loaded.current) pending.current = true;
-        if (pending.current && idleRef.current) reload();
-      };
-      es.addEventListener("todos", (e) => {
-        try {
-          todosPushed(JSON.parse((e as MessageEvent<string>).data));
-        } catch (err) {
-          console.warn("todos: bad pushed list:", err);
-        }
-      });
-      // A reconnect that hits the proxy's 502 mid-restart closes EventSource for good: reopen it ourselves.
-      es.onerror = () => {
-        if (es.readyState === EventSource.CLOSED) retry = setTimeout(open, 500);
-      };
-    };
-    // Back/forward cache (lib/away.ts): an open EventSource keeps the page out of it.
-    const off = onAway({ leave: () => (clearTimeout(retry), es.close()), back: open });
-    open();
-    return () => {
-      clearTimeout(retry);
-      es.close();
-      off();
-    };
-  }, []);
+    if (!version || version === "none") return;
+    loaded.current ??= version;
+    if (version !== loaded.current && !pending.current) {
+      console.info(`version: ${loaded.current} → ${version}${idleRef.current ? "" : ", reload waits until idle"}`);
+      pending.current = true;
+    }
+    if (pending.current && idleRef.current) reload();
+  }, [version]);
 
   useEffect(() => {
     if (idle && pending.current) reload();

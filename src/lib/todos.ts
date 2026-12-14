@@ -2,8 +2,8 @@
 // can take a while (gh, up to 20 s on a refresh), so it registers with away.ts: aborted on leave, retried on back.
 // Same for the issue picked as a new conversation's context (GET /someclaw/todos/issue, prefetched on pick) and for
 // closing/reopening one (POST there): its answer goes to every useIssue of that issue and to the sidebar list.
-// The server also pushes the list over /someclaw/events (`event: todos`, via useVersionReload → todosPushed) whenever it
-// changes (rocky's gh writes, its poll); a tab coming back into view loads it again (the server refetches past its TTL).
+// The server also pushes the list over /someclaw/ws (`todos`, via useBroker → todosPushed) on every (re)connect when it
+// has one cached and whenever it changes (rocky's gh writes, its poll while a browser is connected).
 import { useCallback, useEffect, useRef, useState } from "react";
 import { dropIssue, type IssueDetail, type IssueRef, type IssueStateChange, type Todos } from "../../shared/todos";
 import { onAway } from "./away";
@@ -15,7 +15,7 @@ const KEY = "todos";
 
 type TodosListener = (t: Todos) => void;
 const pushListeners = new Set<TodosListener>();
-/** The list the server pushed over /someclaw/events. */
+/** The list the server pushed over /someclaw/ws. */
 export function todosPushed(t: Todos) {
   if (!t || !Array.isArray(t.repos) || typeof t.at !== "string") return console.warn("todos: pushed list has an unexpected shape, ignored");
   console.debug(`todos: server pushed ${t.total} issue(s) (${t.at})`);
@@ -67,17 +67,6 @@ export function useTodos() {
     pushListeners.add(show);
     return () => void pushListeners.delete(show);
   }, [show]);
-
-  // Back in view: load (the server's cache answers, or it refetches past its TTL and pushes to other pages too).
-  useEffect(() => {
-    const visible = () => {
-      if (document.visibilityState !== "visible" || ctrl.current) return;
-      console.debug("todos: visible again, loading");
-      void load();
-    };
-    document.addEventListener("visibilitychange", visible);
-    return () => document.removeEventListener("visibilitychange", visible);
-  }, [load]);
 
   // Closed here: out of the list right away (the server dropped it from its cache too); reopened: reload (server cache
   // cleared, gh search may take a moment to list it again).

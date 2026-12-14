@@ -1,57 +1,21 @@
 import { Check, ChevronDown } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ModelOption } from "../../shared/protocol";
-import { api } from "../lib/gateway";
-
-type ConfigEntry = { path: string; value: unknown };
-
-export type ModelConfig = { options: ModelOption[]; defaultRef: string | null; /** cache_ttl per provider ref, raw ("1h", "<unset>") */ ttls: Record<string, unknown> };
-
-/** Provider profiles (providers.models.<family>.<alias>) + rocky's default ref + cache TTLs. Loaded once per page. */
-let optionsPromise: Promise<ModelConfig> | null = null;
-export function loadOptions() {
-  return (optionsPromise ??= Promise.all([
-    api<{ entries: ConfigEntry[] }>("/api/config/list?prefix=providers.models"),
-    api<{ value: unknown }>("/api/config/prop?path=agents.rocky.model_provider"),
-  ])
-    .then(([config, current]) => {
-      const options: ModelOption[] = [];
-      const ttls: Record<string, unknown> = {};
-      for (const e of config.entries) {
-        const m = /^providers\.models\.([^.]+)\.([^.]+)\.(model|cache_ttl)$/.exec(e.path);
-        if (!m) continue;
-        if (m[3] === "cache_ttl") ttls[`${m[1]}.${m[2]}`] = e.value;
-        else options.push({ ref: `${m[1]}.${m[2]}`, family: m[1]!, alias: m[2]!, model: typeof e.value === "string" ? e.value : "" });
-      }
-      options.sort((a, b) => a.family.localeCompare(b.family) || a.model.localeCompare(b.model) || a.alias.localeCompare(b.alias));
-      return { options, defaultRef: typeof current.value === "string" ? current.value : null, ttls };
-    })
-    .catch((e) => {
-      optionsPromise = null; // retry on next open
-      throw e;
-    }));
-}
+import { useModels } from "../lib/pushed";
 
 const label = (o: ModelOption) => o.model || o.alias;
 
 /** Per-conversation model picker: one dropdown, grouped by provider family. value null = rocky's default. */
 export function ModelSelector({ value, onChange }: { value: string | null; onChange: (ref: string | null) => void }) {
-  const [data, setData] = useState<ModelConfig | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // Provider profiles + rocky's default, pushed by the server (`models`); error: its last load failed (options are
+  // then from the load before, or the page-load cache).
+  const models = useModels();
+  const data = models && (models.options.length || !models.error) ? models : null;
+  const error = models?.error ?? null;
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const root = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    let live = true;
-    loadOptions()
-      .then((d) => live && (setData(d), setError(null)))
-      .catch((e) => live && setError(e instanceof Error ? e.message : String(e)));
-    return () => {
-      live = false;
-    };
-  }, [open]);
 
   const options = data?.options ?? [];
   const def = options.find((o) => o.ref === data?.defaultRef);

@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ClientMsg, Delivered, Conversation, GatewayEvent, ServerMsg, ToolLog, HistoryMessage, TurnModel, Usage, Limits, SearchResult } from "../../shared/protocol";
+import { WS_UNAUTHORIZED } from "../../shared/protocol";
 import { getToken } from "./gateway";
+import { ACK_MS, closeReason, connectTimeout, PING_ACK_MS, PING_MS, retryDelay } from "./reconnect";
+import { configStore, modelsPushed, versionStore } from "./pushed";
+import { todosPushed } from "./todos";
 import { cacheGet, cachePut } from "./cache";
 import { onAway } from "./away";
 import { useExpiry } from "./autodismiss";
@@ -13,9 +17,6 @@ export type Search = { q: string; results: SearchResult[]; error: string | null;
 
 /** Toast in the corner. link: the broker socket is down (stays until it reconnects); the rest auto-dismisses. */
 export type BrokerError = { id: number; message: string; link?: true };
-
-const ACK_MS = 8000;
-const PING_MS = 20_000;
 
 /** One /someclaw/ws socket to the broker: conversation list for the sidebar + the open conversation ("" = none yet).
  * Also syncs composer drafts (lib/drafts.ts) and returns `fresh`, the id of the shared new-conversation slot. */
@@ -48,18 +49,17 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
   }, [pushError]);
 
   // Composer messages until the broker answers done/rejected. A phone that slept or switched networks can keep a dead
-  // socket that still reads OPEN: no ack in ACK_MS closes it, which rejects everything unacked (and reconnects).
+  // socket that still reads OPEN: no ack in ACK_MS drops it, which rejects everything unacked (and reconnects).
   // Acked but lost before done/rejected: resolved, the broker has it (giving it back could send it twice).
-  const kill = useRef<(sock: WebSocket) => void>(() => {});
-  const unacked = useRef(new Map<string, { acked: boolean; resolve: () => void; reject: (e: Error) => void }>());
+  const drop = useRef<(sock: WebSocket, why: string) => void>(() => {});
+  const unacked = useRef(new Map<string, { acked: boolean; onAck?: () => void; resolve: () => void; reject: (e: Error) => void }>());
   const lose = (why: string) => {
     for (const p of unacked.current.values()) p.acked ? p.resolve() : p.reject(new Error(why));
     unacked.current.clear();
   };
   /** Sends a composer message; resolves once the broker handled it, rejects (error shown) when it may not have it or
-   * refused it. */
-  /** quiet: no error shown (drafts: still unsynced, sent again on reconnect). */
-  const deliver = useCallback((m: ClientMsg & Delivered, quiet = false): Promise<void> => {
+   * refused it. quiet: no error shown (drafts: still unsynced, sent again on reconnect). onAck: the broker has it. */
+  const deliver = useCallback((m: ClientMsg & Delivered, quiet = false, onAck?: () => void): Promise<void> => {
     const sock = ws.current;
     const fail = (why: string) => {
       if (!quiet) pushError(`${m.type} not sent (${why}): put back in the composer`);
@@ -67,8 +67,8 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
     };
     if (sock?.readyState !== WebSocket.OPEN) return fail("not connected");
     const nonce = crypto.randomUUID();
-    const acked = new Promise<void>((resolve, reject) => unacked.current.set(nonce, { acked: false, resolve, reject }));
-    const timer = setTimeout(() => unacked.current.get(nonce)?.acked === false && kill.current(sock), ACK_MS);
+    const acked = new Promise<void>((resolve, reject) => unacked.current.set(nonce, { acked: false, onAck, resolve, reject }));
+    const timer = setTimeout(() => unacked.current.get(nonce)?.acked === false && drop.current(sock, `no ack in ${ACK_MS / 1000} s (${m.type})`), ACK_MS);
     sock.send(JSON.stringify({ ...m, nonce }));
     return acked.then(
       () => clearTimeout(timer),
@@ -76,114 +76,230 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
     );
   }, [pushError]);
 
+  // The socket's lifecycle; timings in lib/reconnect.ts. A lost socket reconnects right away, then a few fast retries,
+  // then jittered backoff (max BACKOFF_MAX_MS); each attempt's connect timeout escalates 2 → 4 → 8 s. Liveness: a ping
+  // every PING_MS while the tab is visible (and on visible/focus); any frame counts as alive, none in PING_ACK_MS after
+  // a ping drops the socket. `online` always opens a fresh one (the old one may be bound to the network that's gone).
+  // Every loss and reconnect is logged (reason, outage duration, attempt) so flaky links (trains) can be measured.
   useEffect(() => {
     let stopped = false;
     let retry: Timer | undefined;
-    // someclaw restarts in ~70 ms (deploy): retry fast at first, back off if it stays down.
-    let attempt = 0;
+    let connectTimer: Timer | undefined;
+    /** Deadline of the outstanding ping; any inbound frame clears it. */
+    let pingTimer: Timer | undefined;
+    let pinging: Timer | undefined;
+    /** Consecutive failed attempts since the last open: sets connect timeout + backoff. */
+    let failures = 0;
+    /** Current outage (null = connected, or not lost yet). */
+    let outage: { since: number; reason: string } | null = null;
+    const secs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+
+    const alive = () => {
+      clearTimeout(pingTimer);
+      pingTimer = undefined;
+    };
+
     const connect = () => {
+      clearTimeout(retry);
+      retry = undefined;
       setLink("connecting");
       const q = new URLSearchParams({ token: getToken() ?? "" });
       const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/someclaw/ws?${q}`);
       ws.current = sock;
+      let opened = false;
+      const timeout = connectTimeout(failures);
+      connectTimer = setTimeout(() => dropSock(sock, `connect timeout ${timeout / 1000} s`), timeout);
       sock.onopen = () => {
+        clearTimeout(connectTimer);
+        opened = true;
+        if (outage) console.info(`broker: reconnected after ${secs(Date.now() - outage.since)} (attempt ${failures + 1}, lost: ${outage.reason})`);
+        else console.info("broker: connected");
+        outage = null;
+        failures = 0;
         setLink("open");
-        attempt = 0;
         // Reconnected (e.g. someclaw deploy restart): the close errors are resolved.
         setErrors((x) => x.filter((e) => !e.link));
         sock.send(JSON.stringify({ type: "subscribe", id: openRef.current || null } satisfies ClientMsg));
       };
-      sock.onclose = (e) => closed(e.code, e.reason);
-      // Silent socket: a dead one's close handshake can hang for minutes, so drop it now and reconnect. Its late
-      // messages (an ack included) are ignored: what was rejected stays rejected.
-      kill.current = (s) => {
-        if (s !== sock) return;
-        sock.onmessage = sock.onclose = null;
-        sock.close(4000, "no ack");
-        closed(4000, "no ack");
-      };
-      const closed = async (code: number, reason: string) => {
-        if (stopped || ws.current !== sock) return;
-        disconnectDrafts();
-        lose(code === 4000 ? `no reply in ${ACK_MS / 1000} s` : `socket closed ${code}`);
-        setLink("closed");
-        // The upgrade's 401 is invisible here: ask over REST.
-        const auth = await fetch("/api/status", { headers: { authorization: `Bearer ${getToken()}` } }).catch(() => null);
-        if (auth?.status === 401 || code === 4001) return onUnauthorized();
-        // One link error per outage, not one per fast retry.
-        setErrors((x) => [...x.filter((y) => !y.link), { id: ++errorSeq.current, message: `broker socket closed ${code} ${reason}, reconnecting`, link: true }]);
-        retry = setTimeout(connect, attempt++ < 40 ? 250 : 2000);
-      };
+      sock.onclose = (e) => lost(sock, opened, closeReason(e.code, e.reason), e.code);
       sock.onmessage = (e) => {
-        const m: ServerMsg = JSON.parse(e.data);
-        switch (m.type) {
-          case "conversations":
-            setList(m.list);
-            setListError(m.listError);
-            break;
-          case "snapshot":
-            if (m.id === openRef.current) setSnap(m);
-            break;
-          case "event":
-            if (m.id !== openRef.current) break;
-            setSnap((s) => {
-              if (!s || s.id !== m.id) return s;
-              const ev = m.event;
-              if (ev.type === "chunk_reset") return { ...s, turn: s.turn.filter((x) => x.type !== "chunk") };
-              const last = s.turn.at(-1);
-              if (ev.type === "chunk" && last?.type === "chunk")
-                return { ...s, turn: [...s.turn.slice(0, -1), { ...last, content: String(last.content ?? "") + String(ev.content ?? "") }] };
-              return { ...s, turn: [...s.turn, ev] };
-            });
-            break;
-          case "drafts":
-            setFresh(m.fresh);
-            setDrafts(m.drafts, (id, draft) => deliver({ type: "draft", id, draft }, true));
-            break;
-          case "draft":
-            remoteDraft(m.id, m.draft);
-            break;
-          case "fresh":
-            setFresh(m.id);
-            break;
-          case "usage":
-            setUsage(m.usage);
-            setLimits(m.limits ?? null); // older server: no limits
-            break;
-          case "search":
-            if (m.seq === seq.current) setFound({ q: m.q, results: m.results, error: m.error, loading: false });
-            break;
-          case "ack": {
-            const p = unacked.current.get(m.nonce);
-            if (p) p.acked = true;
-            break;
-          }
-          case "done":
-            unacked.current.get(m.nonce)?.resolve();
-            unacked.current.delete(m.nonce);
-            break;
-          case "rejected":
-            unacked.current.get(m.nonce)?.reject(new Error(m.message));
-            unacked.current.delete(m.nonce);
-            break;
-          case "error":
-            pushError(m.message);
-            break;
-          case "unauthorized":
-            stopped = true;
-            onUnauthorized();
-            break;
-        }
+        alive();
+        receive(JSON.parse(e.data));
       };
+      socks.set(sock, () => opened);
     };
+    /** Whether each socket ever opened (a lost open socket starts an outage, a failed attempt continues one). */
+    const socks = new WeakMap<WebSocket, () => boolean>();
+
+    /** Drops a socket that's silent or superseded now: a dead one's close handshake can hang for minutes. Its late
+     * messages (an ack included) are ignored: what was rejected stays rejected. */
+    const dropSock = (sock: WebSocket, why: string, now = false) => {
+      if (ws.current !== sock) return;
+      sock.onopen = sock.onmessage = sock.onclose = null;
+      sock.close(4000, why.slice(0, 100));
+      lost(sock, socks.get(sock)?.() ?? false, why, 4000, now);
+    };
+    drop.current = dropSock;
+
+    const lost = (sock: WebSocket, opened: boolean, why: string, code: number, now = false) => {
+      if (stopped || ws.current !== sock) return;
+      clearTimeout(connectTimer);
+      alive();
+      if (code === WS_UNAUTHORIZED) {
+        console.warn("broker: pairing token rejected (4001), back to pairing");
+        stopped = true;
+        return onUnauthorized();
+      }
+      disconnectDrafts();
+      lose(why);
+      setLink("closed");
+      if (opened || !outage) {
+        outage = { since: Date.now(), reason: why };
+        failures = 0;
+        console.warn(`broker: socket lost (${why}), reconnecting`);
+      } else {
+        failures++;
+      }
+      const attempt = failures + 1;
+      const wait = now ? 0 : retryDelay(attempt);
+      if (failures) console.warn(`broker: attempt ${failures} failed (${why}), down ${secs(Date.now() - outage.since)}, attempt ${attempt} in ${wait} ms (connect timeout ${connectTimeout(failures) / 1000} s)`);
+      // One link error per outage, not one per fast retry.
+      setErrors((x) => [...x.filter((y) => !y.link), { id: ++errorSeq.current, message: `broker socket ${why}, reconnecting (attempt ${attempt})`, link: true }]);
+      retry = setTimeout(connect, wait);
+    };
+
+    // Liveness. Ping only while visible: a hidden tab's timers are throttled and nobody looks at it.
+    const ping = (why: string) => {
+      const sock = ws.current;
+      if (stopped || pingTimer || sock?.readyState !== WebSocket.OPEN) return;
+      pingTimer = setTimeout(() => {
+        pingTimer = undefined;
+        dropSock(sock, `no frame ${PING_ACK_MS / 1000} s after ping (${why})`);
+      }, PING_ACK_MS);
+      sock.send(JSON.stringify({ type: "ping", nonce: crypto.randomUUID() } satisfies ClientMsg));
+    };
+    /** Back in view / focused: ping an open socket, connect now while waiting out a backoff. */
+    const nudge = (why: string) => {
+      if (stopped || !ws.current) return; // no socket: left the page (away.ts reconnects on back)
+      if (ws.current.readyState === WebSocket.OPEN) return ping(why);
+      if (retry) {
+        console.info(`broker: ${why}, retrying now instead of in the backoff`);
+        connect();
+      }
+    };
+    const pings = () => {
+      clearInterval(pinging);
+      pinging = document.visibilityState === "visible" ? setInterval(() => ping("interval"), PING_MS) : undefined;
+    };
+    const visibility = () => {
+      pings();
+      if (document.visibilityState === "visible") nudge("visible");
+      else alive(); // no deadline while hidden
+    };
+    const focus = () => nudge("focus");
+    const online = () => {
+      const sock = ws.current;
+      if (stopped || !sock) return;
+      console.info("broker: online, opening a fresh socket");
+      if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) dropSock(sock, "network online", true);
+      else connect();
+    };
+    pings();
+    document.addEventListener("visibilitychange", visibility);
+    window.addEventListener("focus", focus);
+    window.addEventListener("online", online);
+
+    const receive = (m: ServerMsg) => {
+      switch (m.type) {
+        case "hello":
+        case "version":
+          versionStore.set(m.version);
+          break;
+        case "todos":
+          todosPushed(m.todos);
+          break;
+        case "config":
+          configStore.set(m.config);
+          break;
+        case "models":
+          modelsPushed(m.models);
+          break;
+        case "conversations":
+          setList(m.list);
+          setListError(m.listError);
+          break;
+        case "snapshot":
+          if (m.id === openRef.current) setSnap(m);
+          break;
+        case "event":
+          if (m.id !== openRef.current) break;
+          setSnap((s) => {
+            if (!s || s.id !== m.id) return s;
+            const ev = m.event;
+            if (ev.type === "chunk_reset") return { ...s, turn: s.turn.filter((x) => x.type !== "chunk") };
+            const last = s.turn.at(-1);
+            if (ev.type === "chunk" && last?.type === "chunk")
+              return { ...s, turn: [...s.turn.slice(0, -1), { ...last, content: String(last.content ?? "") + String(ev.content ?? "") }] };
+            return { ...s, turn: [...s.turn, ev] };
+          });
+          break;
+        case "drafts":
+          setFresh(m.fresh);
+          setDrafts(m.drafts, (id, draft) => deliver({ type: "draft", id, draft }, true));
+          break;
+        case "draft":
+          remoteDraft(m.id, m.draft);
+          break;
+        case "fresh":
+          setFresh(m.id);
+          break;
+        case "usage":
+          setUsage(m.usage);
+          setLimits(m.limits ?? null); // older server: no limits
+          break;
+        case "search":
+          if (m.seq === seq.current) setFound({ q: m.q, results: m.results, error: m.error, loading: false });
+          break;
+        case "ack": {
+          const p = unacked.current.get(m.nonce);
+          if (p && !p.acked) {
+            p.acked = true;
+            p.onAck?.();
+          }
+          break;
+        }
+        case "done":
+          unacked.current.get(m.nonce)?.resolve();
+          unacked.current.delete(m.nonce);
+          break;
+        case "rejected":
+          unacked.current.get(m.nonce)?.reject(new Error(m.message));
+          unacked.current.delete(m.nonce);
+          break;
+        case "error":
+          pushError(m.message);
+          break;
+        case "unauthorized":
+          console.warn("broker: pairing token rejected, back to pairing");
+          stopped = true;
+          onUnauthorized();
+          break;
+      }
+    };
+
     // Back/forward cache (lib/away.ts): no socket while leaving; back: reconnect, fresh subscribe + snapshot.
     const off = onAway({
       leave: () => {
         clearTimeout(retry);
+        retry = undefined;
+        clearTimeout(connectTimer);
+        alive();
+        outage = null;
+        failures = 0;
         const sock = ws.current;
         ws.current = null;
         if (!sock) return;
-        sock.onmessage = sock.onclose = null;
+        sock.onopen = sock.onmessage = sock.onclose = null;
         const closed = sock.readyState === WebSocket.CLOSED ? undefined : new Promise((r) => sock.addEventListener("close", r, { once: true }));
         sock.close(1000, "leaving page");
         disconnectDrafts();
@@ -196,7 +312,13 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
     return () => {
       stopped = true;
       clearTimeout(retry);
+      clearTimeout(connectTimer);
+      clearInterval(pinging);
+      alive();
       off();
+      document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("focus", focus);
+      window.removeEventListener("online", online);
       ws.current?.close();
     };
   }, []);
@@ -212,31 +334,6 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
     if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(JSON.stringify({ type: "subscribe", id: openId || null } satisfies ClientMsg));
   }, [openId]);
   useEffect(() => void (fresh && localStorage.setItem("fresh", fresh)), [fresh]);
-
-  // Heartbeat: a page that only watches never sends, so a silently dead socket (still OPEN, green dot) froze it until
-  // a refresh. Ping every PING_MS and on return/network change; no ack in ACK_MS drops it and reconnects (deliver).
-  useEffect(() => {
-    let busy = false;
-    const ping = () => {
-      if (busy || ws.current?.readyState !== WebSocket.OPEN) return;
-      busy = true;
-      deliver({ type: "ping" }, true).then(
-        () => (busy = false),
-        () => (busy = false),
-      );
-    };
-    const visible = () => document.visibilityState === "visible" && ping();
-    const t = setInterval(ping, PING_MS);
-    document.addEventListener("visibilitychange", visible);
-    window.addEventListener("online", ping);
-    window.addEventListener("focus", ping);
-    return () => {
-      clearInterval(t);
-      document.removeEventListener("visibilitychange", visible);
-      window.removeEventListener("online", ping);
-      window.removeEventListener("focus", ping);
-    };
-  }, [deliver]);
 
   // Message search (server/search.ts); titles are matched in the browser. Debounced, latest query wins.
   const searchTimer = useRef<Timer>(undefined);
