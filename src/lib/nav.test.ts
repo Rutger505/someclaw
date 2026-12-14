@@ -36,6 +36,14 @@ test("nav: sent from the slot becomes that conversation without the issue; sent 
   expect(nav(c, { type: "sent", id: "c1" })).toBe(c);
 });
 
+test("nav: archiving the open conversation leaves it for a blank slot; archiving another changes nothing", () => {
+  const s: Nav = { route: "abc", issue: null, issueView: "abc" };
+  expect(nav(s, { type: "archived", id: "abc" })).toEqual(initialNav(null));
+  expect(nav(s, { type: "archived", id: "other" })).toBe(s);
+  const slot = initialNav(null);
+  expect(nav(slot, { type: "archived", id: "abc" })).toBe(slot);
+});
+
 test("nav: issue panel + remove", () => {
   const s = nav(initialNav("c1"), { type: "issue-view", id: "c1" });
   expect(s.issueView).toBe("c1");
