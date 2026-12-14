@@ -2,8 +2,8 @@
 // PRs are excluded by default). Cached in memory for a minute; ?refresh=1 skips the cache. One issue + comments for a
 // conversation's context: /someclaw/todos/issue (not cached). POST there closes/reopens it (gh issue close/reopen).
 // Kept current without the agent: rocky's own gh issue writes (broker → ghCommandRan, debounced) refetch the list and
-// override the issues they touched until search catches up; a 5 min poll runs while a page listens on /someclaw/events.
-// Every change of the cached list goes out to those pages (onTodos). Titles and bodies are never logged.
+// override the issues they touched until search catches up; a 5 min poll runs while a browser is connected to
+// /someclaw/ws. Every change of the cached list goes out to those browsers (onTodos, pushed by the broker). Titles and bodies are never logged.
 import { dropIssue, type IssueDetail, type IssueStateChange, type Todo, type TodoLabel, type TodoRepo, type Todos } from "../shared/todos";
 import { tokenValid } from "./gateway";
 import { ghIssueWrites, type GhWrite } from "./ghwrites";
@@ -18,7 +18,7 @@ const CLOSED_HIDE_MS = 10 * 60_000;
 const OVERRIDE_MS = CLOSED_HIDE_MS;
 /** Quiet time after rocky's last issue write before the list is refetched (several writes in a turn → one refetch). */
 const TRIGGER_DEBOUNCE_MS = 1500;
-/** Background refetch while ≥1 page listens (pushed only when the list changed). */
+/** Background refetch while ≥1 browser is connected (pushed only when the list changed). */
 const POLL_MS = 5 * 60_000;
 /** Issue refs looked up per triggered refresh (gh issue view each); the rest just wait for search. */
 const MAX_TRIGGER_REFS = 10;
@@ -140,7 +140,7 @@ const sameList = (a: Todos, b: Todos) => a.total === b.total && a.truncated === 
 
 type Listener = (t: Todos) => void;
 const listeners = new Set<Listener>();
-/** Called with the list whenever the cached one changes (server.ts pushes it over /someclaw/events). */
+/** Called with the list whenever the cached one changes (the broker pushes it over /someclaw/ws). */
 export const onTodos = (f: Listener) => (listeners.add(f), () => void listeners.delete(f));
 
 function setCache(todos: Todos, why: string, at = Date.now()) {
@@ -149,6 +149,16 @@ function setCache(todos: Todos, why: string, at = Date.now()) {
   if (!changed) return console.debug(`todos: ${why}: list unchanged`);
   console.debug(`todos: ${why}: list changed, pushing to ${listeners.size} listener(s)`);
   for (const f of listeners) f(todos);
+}
+
+/** Last fetched list (any age), null before the first gh run succeeded: what a browser gets on connect. */
+export const cachedTodos = (): Todos | null => cache?.todos ?? null;
+
+/** Nothing cached yet (fresh start): load in the background; onTodos pushes it. Never throws. */
+export function warmTodos() {
+  if (cache || inflight) return;
+  console.debug("todos: no list cached, loading for the connected browser");
+  load(false).catch((e) => console.warn(`todos: initial load failed: ${(e as Error).message}`));
 }
 
 async function load(refresh: boolean): Promise<Todos> {
@@ -246,16 +256,16 @@ async function flushWrites() {
 }
 
 let pollTimer: Timer | undefined;
-/** Number of pages listening on /someclaw/events: the background poll runs only while there is one. */
+/** Number of browsers connected to /someclaw/ws: the background poll runs only while there is one. */
 export function setWatchers(n: number) {
   if (n > 0 && !pollTimer) {
-    console.debug(`todos: ${n} page(s) listening, polling every ${POLL_MS / 60_000} min`);
+    console.debug(`todos: ${n} browser(s) connected, polling every ${POLL_MS / 60_000} min`);
     pollTimer = setInterval(() => {
       if (cache && Date.now() - cache.at < TTL_MS) return console.debug("todos: poll skipped, cache fresh");
       refetch().catch((e) => console.warn(`todos: background poll failed: ${(e as Error).message}`));
     }, POLL_MS);
   } else if (n === 0 && pollTimer) {
-    console.debug("todos: no page listening, poll stopped");
+    console.debug("todos: no browser connected, poll stopped");
     clearInterval(pollTimer);
     pollTimer = undefined;
   }

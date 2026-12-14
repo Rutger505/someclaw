@@ -1,8 +1,19 @@
 import type { Attachment } from "./attachments";
-import type { IssueRef } from "./todos";
+import type { ConfigStatus, ModelConfig } from "./config";
+import type { IssueRef, Todos } from "./todos";
 
 // Browser <-> someclaw server protocol over /someclaw/ws. The server (broker) owns the gateway sockets, so turns
-// and status survive tab switches, reloads and closed browsers.
+// and status survive tab switches, reloads and closed browsers. It is the browser's only persistent connection: the
+// server pushes everything over it (conversations, usage, version, issues, gateway config), the browser never talks
+// to the gateway itself (only POST /api/pair, before it has a token).
+//
+// Auth: /someclaw/ws?token=<pairing token>. A token the gateway rejects is still upgraded, then gets `unauthorized`
+// and close code WS_UNAUTHORIZED (also sent to every open socket when the gateway starts rejecting the broker's token):
+// back to pairing. Any other close (incl. 1006 when the gateway can't be asked right now: HTTP 503 on upgrade) =
+// reconnect.
+
+/** Close code: pairing token rejected, pair again. Never reconnect with the same token. */
+export const WS_UNAUTHORIZED = 4001;
 
 /** Raw gateway /ws/chat event (chunk, chunk_reset, message, done, aborted, tool_call, tool_result, error, session_start,
  * ask_user (the broker stamps `asked_at`/`deadline`/`timeout` on it, server/questions.ts), ...), plus `user` for a
@@ -218,10 +229,26 @@ export type ClientMsg =
   | ({ type: "draft"; id: string; draft: Draft } & Delivered)
   /** Reset to here: keep history[0..keep), delete everything after. `seen`: history length the browser showed. */
   | { type: "reset"; id: string; keep: number; seen: number }
+  /** Reload the gateway (POST /admin/reload); the server waits for its /health (60 s) itself. done = healthy again,
+   * rejected = the real error. Progress also goes to every browser as `config.reload`. */
+  | ({ type: "reload" } & Delivered)
   /** Liveness: only the ack matters. A socket that died silently (sleep, network switch, proxy) still reads OPEN. */
   | ({ type: "ping" } & Delivered);
 
 export type ServerMsg =
+  /** First message on every (re)connect, after the token checked out. version: build version (hash of
+   * dist/index.html); differs from the page's = reload when idle. Then follow drafts, conversations, usage and, when
+   * the server has them, config, models and todos. */
+  | { type: "hello"; version: string }
+  /** New build (deploy, build --watch). */
+  | { type: "version"; version: string }
+  /** Sidebar issues (server/todos.ts): on connect when cached, then on every change. */
+  | { type: "todos"; todos: Todos }
+  /** Gateway reload banner: pending reload + drift (polled by the server while a browser is connected) and the state
+   * of a reload started here. On connect, then only on change. */
+  | { type: "config"; config: ConfigStatus }
+  /** Model picker: provider profiles + rocky's default. On connect, then only on change. */
+  | { type: "models"; models: ModelConfig }
   | { type: "conversations"; list: Conversation[]; listError: string | null }
   /** Sent on subscribe and after each turn: persisted history, tool logs and the events of the running turn so far. */
   | { type: "snapshot"; id: string; history: HistoryMessage[]; tools: ToolLog[]; turns: TurnModel[]; turn: GatewayEvent[]; historyError: string | null;
