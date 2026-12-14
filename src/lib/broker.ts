@@ -3,12 +3,16 @@ import type { ClientMsg, Delivered, Conversation, GatewayEvent, ServerMsg, ToolL
 import { getToken } from "./gateway";
 import { cacheGet, cachePut } from "./cache";
 import { onAway } from "./away";
+import { useExpiry } from "./autodismiss";
 import { disconnectDrafts, remoteDraft, setDrafts } from "./drafts";
 
 /** stale: from the page-load cache (src/lib/cache.ts), the broker's fresh one hasn't arrived yet. */
 export type Snapshot = { stale?: true } & { id: string; history: HistoryMessage[]; tools: ToolLog[]; turns: TurnModel[]; turn: GatewayEvent[]; historyError: string | null; model: string | null };
 export type Link = "connecting" | "open" | "closed";
 export type Search = { q: string; results: SearchResult[]; error: string | null; loading: boolean };
+
+/** Toast in the corner. link: the broker socket is down (stays until it reconnects); the rest auto-dismisses. */
+export type BrokerError = { id: number; message: string; link?: true };
 
 const ACK_MS = 8000;
 const PING_MS = 20_000;
@@ -25,15 +29,23 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
   const [limits, setLimits] = useState<Limits | null>(null);
   const [found, setFound] = useState<Search | null>(null);
   const seq = useRef(0);
-  const [errors, setErrors] = useState<{ at: number; message: string; link?: true }[]>([]);
+  const [errors, setErrors] = useState<BrokerError[]>([]);
+  // Failed sends/actions clear after ERROR_TTL_MS; the link error stays until the socket is back (onopen drops it).
+  const errorSeq = useRef(0);
+  const expiry = useExpiry<number>("broker", (id) => setErrors((x) => x.filter((e) => e.id !== id)));
+  const pushError = useCallback((message: string) => {
+    const id = ++errorSeq.current;
+    setErrors((x) => [...x, { id, message }]);
+    expiry.start(id);
+  }, [expiry]);
   const ws = useRef<WebSocket>(null);
   const openRef = useRef(openId);
   openRef.current = openId;
 
   const send = useCallback((m: ClientMsg) => {
-    if (ws.current?.readyState !== WebSocket.OPEN) return setErrors((e) => [...e, { at: Date.now(), message: `not connected (${m.type} dropped)` }]);
+    if (ws.current?.readyState !== WebSocket.OPEN) return pushError(`not connected (${m.type} dropped)`);
     ws.current.send(JSON.stringify(m));
-  }, []);
+  }, [pushError]);
 
   // Composer messages until the broker answers done/rejected. A phone that slept or switched networks can keep a dead
   // socket that still reads OPEN: no ack in ACK_MS closes it, which rejects everything unacked (and reconnects).
@@ -50,7 +62,7 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
   const deliver = useCallback((m: ClientMsg & Delivered, quiet = false): Promise<void> => {
     const sock = ws.current;
     const fail = (why: string) => {
-      if (!quiet) setErrors((e) => [...e, { at: Date.now(), message: `${m.type} not sent (${why}): put back in the composer` }]);
+      if (!quiet) pushError(`${m.type} not sent (${why}): put back in the composer`);
       return Promise.reject(new Error(why));
     };
     if (sock?.readyState !== WebSocket.OPEN) return fail("not connected");
@@ -62,7 +74,7 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
       () => clearTimeout(timer),
       (e: Error) => (clearTimeout(timer), fail(e.message)),
     );
-  }, []);
+  }, [pushError]);
 
   useEffect(() => {
     let stopped = false;
@@ -99,7 +111,7 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
         const auth = await fetch("/api/status", { headers: { authorization: `Bearer ${getToken()}` } }).catch(() => null);
         if (auth?.status === 401 || code === 4001) return onUnauthorized();
         // One link error per outage, not one per fast retry.
-        setErrors((x) => [...x.filter((y) => !y.link), { at: Date.now(), message: `broker socket closed ${code} ${reason}, reconnecting`, link: true }]);
+        setErrors((x) => [...x.filter((y) => !y.link), { id: ++errorSeq.current, message: `broker socket closed ${code} ${reason}, reconnecting`, link: true }]);
         retry = setTimeout(connect, attempt++ < 40 ? 250 : 2000);
       };
       sock.onmessage = (e) => {
@@ -155,7 +167,7 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
             unacked.current.delete(m.nonce);
             break;
           case "error":
-            setErrors((x) => [...x, { at: Date.now(), message: m.message }]);
+            pushError(m.message);
             break;
           case "unauthorized":
             stopped = true;
@@ -256,6 +268,9 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
   }, [list, snap]);
   useEffect(() => onAway({ leave: flush, back: () => {} }), []);
 
-  const dismissError = (at: number) => setErrors((x) => x.filter((e) => e.at !== at));
+  const dismissError = (id: number) => {
+    expiry.cancel(id);
+    setErrors((x) => x.filter((e) => e.id !== id));
+  };
   return { list, listError, snap, link, errors, dismissError, send, deliver, usage, limits, found, search, fresh };
 }

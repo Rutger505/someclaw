@@ -235,10 +235,10 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
       {errors.length > 0 && (
         <div className="absolute top-4 right-4 z-30 flex w-96 max-w-[calc(100%-2rem)] flex-col gap-2">
           {errors.slice(-4).map((e) => (
-            <div key={e.at} className="flex gap-2.5 rounded-xl border border-err/30 bg-elevated px-3.5 py-2.5 shadow-xl shadow-black/30">
+            <div key={e.id} className="flex gap-2.5 rounded-xl border border-err/30 bg-elevated px-3.5 py-2.5 shadow-xl shadow-black/30">
               <CircleAlert size={16} className="mt-0.5 shrink-0 text-err" />
               <p className="min-w-0 flex-1 font-mono text-xs break-words text-err/90">{e.message}</p>
-              <button onClick={() => dismissError(e.at)} title="Dismiss" className="-m-1 grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg">
+              <button onClick={() => dismissError(e.id)} title="Dismiss" className="-m-1 grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg">
                 <X size={14} />
               </button>
             </div>

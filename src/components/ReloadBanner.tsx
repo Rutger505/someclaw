@@ -1,5 +1,6 @@
 import { RefreshCw, TriangleAlert, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { useTransient } from "../lib/autodismiss";
 import { api, getToken, HttpError } from "../lib/gateway";
 
 type ReloadStatus = {
@@ -20,7 +21,8 @@ export function ReloadBanner({ busy }: { busy: boolean }) {
   const [paths, setPaths] = useState<{ pending: string[]; drifted: string[] } | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState<string | null>(null);
-  const [reload, setReload] = useState<{ state: "running" } | { state: "error"; message: string } | null>(null);
+  const [reloading, setReloading] = useState(false);
+  const [reloadError, setReloadError] = useTransient<string>("reload");
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
@@ -54,7 +56,8 @@ export function ReloadBanner({ busy }: { busy: boolean }) {
   }, [tick]);
 
   const run = async () => {
-    setReload({ state: "running" });
+    setReloading(true);
+    setReloadError(null);
     try {
       const res = await fetch("/someclaw/reload", { method: "POST", headers: { authorization: `Bearer ${getToken()}` } });
       if (!res.ok) throw new Error(`POST /admin/reload: ${res.status} ${await res.text()}`);
@@ -65,17 +68,18 @@ export function ReloadBanner({ busy }: { busy: boolean }) {
         if (h?.ok) break;
         if (i === 299) throw new Error(`gateway not healthy 60 s after reload: /health ${h ? `${h.status} ${await h.text()}` : "unreachable"}`);
       }
-      setReload(null);
       setTick((t) => t + 1);
     } catch (e) {
-      setReload({ state: "error", message: e instanceof Error ? e.message : String(e) });
+      setReloadError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setReloading(false);
     }
   };
 
   const pending = paths?.pending ?? [];
   const drifted = paths?.drifted ?? [];
   const sig = `${pending.join(",")}|${drifted.join(",")}`;
-  if ((!pending.length && !drifted.length && reload?.state !== "error") || dismissed === sig) return null;
+  if ((!pending.length && !drifted.length && !reloadError) || dismissed === sig) return null;
 
   const text =
     pending.length && drifted.length
@@ -96,17 +100,17 @@ export function ReloadBanner({ busy }: { busy: boolean }) {
             {shown.length > 4 && ` · +${shown.length - 4} more`}
           </p>
         )}
-        {reload?.state === "error" && <p className="font-mono text-xs break-words text-err">{reload.message}</p>}
+        {reloadError && <p className="font-mono text-xs break-words text-err">{reloadError}</p>}
         {pollError && <p className="font-mono text-xs break-words text-err">{pollError}</p>}
       </div>
       <button
         onClick={run}
-        disabled={busy || reload?.state === "running"}
+        disabled={busy || reloading}
         title={busy ? "A turn is running: reloading restarts the gateway. Wait until it's done." : "POST /admin/reload"}
         className="flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-elevated px-2.5 text-xs text-fg ring-1 ring-line-strong transition-colors hover:bg-warn/15 hover:ring-warn/40 disabled:opacity-50 disabled:hover:bg-elevated disabled:hover:ring-line-strong"
       >
-        <RefreshCw size={13} className={reload?.state === "running" ? "animate-spin" : ""} />
-        {reload?.state === "running" ? "Reloading…" : "Reload gateway"}
+        <RefreshCw size={13} className={reloading ? "animate-spin" : ""} />
+        {reloading ? "Reloading…" : "Reload gateway"}
       </button>
       <button onClick={() => setDismissed(sig)} title="Dismiss until something else changes" className="-mr-1 grid size-7 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg">
         <X size={14} />
