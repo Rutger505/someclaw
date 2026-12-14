@@ -15,7 +15,7 @@ export async function api<T>(token: string, path: string, init: RequestInit = {}
   const res = await fetch(GATEWAY + path, {
     ...init,
     headers: { "content-type": "application/json", authorization: `Bearer ${token}`, ...init.headers },
-    signal: AbortSignal.timeout(15_000),
+    signal: init.signal ?? AbortSignal.timeout(15_000),
   });
   const body = await res.text();
   if (!res.ok) throw new GatewayError(res.status, `${init.method ?? "GET"} ${path}: ${res.status} ${body.slice(0, 300)}`, body);
@@ -54,8 +54,19 @@ export async function truncateSession(token: string, id: string, keep: number, s
 }
 
 export async function tokenValid(token: string) {
-  const res = await fetch(`${GATEWAY}/api/status`, { headers: { authorization: `Bearer ${token}` } });
+  const res = await fetch(`${GATEWAY}/api/status`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000) });
   return res.status !== 401;
+}
+
+/** Pairing token check that tells a rejected token (401) from a gateway that can't answer (down, 5xx, timeout). */
+export async function checkToken(token: string): Promise<"valid" | "invalid" | "unreachable"> {
+  try {
+    const res = await fetch(`${GATEWAY}/api/status`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000) });
+    if (res.status === 401) return "invalid";
+    return res.ok ? "valid" : "unreachable";
+  } catch {
+    return "unreachable";
+  }
 }
 
 /** model: provider ref for this session (model_provider query param); omitted = the agent's configured default. */

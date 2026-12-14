@@ -225,7 +225,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
         </div>
       )}
       <div className="flex h-full min-w-0 flex-1 flex-col">
-        <ReloadBanner busy={!!list?.some((c) => c.status === "running" && !c.parked)} />
+        <ReloadBanner busy={!!list?.some((c) => c.status === "running" && !c.parked)} deliver={deliver} />
         <Chat
           ref={chat}
           id={openId}

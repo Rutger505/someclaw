@@ -10,15 +10,6 @@ export class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 
-export async function api<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    headers: { "content-type": "application/json", authorization: `Bearer ${getToken()}`, ...init.headers },
-  });
-  if (!res.ok) throw new HttpError(res.status, `${init.method ?? "GET"} ${path}: ${res.status} ${await res.text()}`);
-  return res.headers.get("content-type")?.includes("json") ? res.json() : (res.text() as T);
-}
-
 export async function pair(code: string) {
   const res = await fetch("/api/pair", {
     method: "POST",
@@ -42,7 +33,6 @@ export async function pollPairing(id: string): Promise<{ status: "pending" | "ap
   return res.json();
 }
 
-/** The WS upgrade's 401 is invisible to the browser, so check the token over REST first. */
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Picked files are read one at a time: Firefox for Android fails one of several photos picked at once when they're

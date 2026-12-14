@@ -12,7 +12,8 @@ import { outboxItemLabel, outboxWait } from "../lib/outbox";
 import { Markdown } from "./Markdown";
 import { convTitle, IconButton, StatusIcon } from "./Sidebar";
 import { Plan, ToolGroup } from "./Tools";
-import { loadOptions, ModelSelector } from "./ModelSelector";
+import { ModelSelector } from "./ModelSelector";
+import { useModels } from "../lib/pushed";
 import { cacheState, DEFAULT_TTL_SECS, ttlSecs } from "../lib/promptcache";
 import { clipboardFiles, Editor, type EditorHandle } from "./Editor";
 import { AttachmentChip } from "./Attachments";
@@ -587,27 +588,18 @@ type RowProps = { item: Item; reset?: Reset; onAnswer: (requestId: string, answe
  * provider the next send uses): the next send re-sends the whole prefix uncached. Re-renders itself the moment it expires.
  */
 function useCacheWarning(items: Item[], snap: Snapshot | null, channel: string | null): { text: string; title: string } | null {
-  const [ttl, setTtl] = useState<{ secs: number; note: string } | null>(null);
+  const models = useModels();
   const [, tick] = useState(0);
   // channel threads run on the channel's model; the per-conversation pick only applies to our own conversations
   const picked = channel ? null : (snap?.model ?? null);
-  useEffect(() => {
-    let live = true;
-    loadOptions()
-      .then(({ defaultRef, ttls }) => {
-        const ref = picked ?? defaultRef;
-        const secs = ref ? ttlSecs(ttls[ref]) : null;
-        if (live) setTtl(secs !== null ? { secs, note: `cache_ttl of ${ref}` } : { secs: DEFAULT_TTL_SECS, note: `${ref ?? "default provider"} sets no cache_ttl: Anthropic default 5m` });
-      })
-      .catch((e) => {
-        const msg = e instanceof Error ? e.message : String(e);
-        console.warn(`someclaw: cache_ttl unreadable, assuming 5m: ${msg}`);
-        if (live) setTtl({ secs: DEFAULT_TTL_SECS, note: `config unreadable (${msg}): Anthropic default 5m` });
-      });
-    return () => {
-      live = false;
-    };
-  }, [picked]);
+  // null until the server pushed models (or the page-load cache had them): no hint yet
+  const ttl = useMemo(() => {
+    if (!models) return null;
+    if (models.error && !models.options.length) return { secs: DEFAULT_TTL_SECS, note: `config unreadable (${models.error}): Anthropic default 5m` };
+    const ref = picked ?? models.defaultRef;
+    const secs = ref ? ttlSecs(models.ttls[ref]) : null;
+    return secs !== null ? { secs, note: `cache_ttl of ${ref}` } : { secs: DEFAULT_TTL_SECS, note: `${ref ?? "default provider"} sets no cache_ttl: Anthropic default 5m` };
+  }, [models, picked]);
   const state = ttl && snap ? cacheState(items, snap.turns, ttl.secs) : null;
   const left = state ? state.expires - Date.now() : 0;
   useEffect(() => {
@@ -999,14 +991,7 @@ function ParkedCard({ parked, onCancel }: { parked: Parked; onCancel: () => void
 
 /** Provider ref the next turn runs on: the picked one, else rocky's default (null until loaded = unknown). */
 function useProvider(picked: string | null): string | null {
-  const [def, setDef] = useState<string | null>(null);
-  useEffect(() => {
-    let live = true;
-    loadOptions()
-      .then((o) => live && setDef(o.defaultRef))
-      .catch((e) => console.warn(`someclaw: default provider: ${e instanceof Error ? e.message : e}`));
-    return () => void (live = false);
-  }, []);
+  const def = useModels()?.defaultRef ?? null;
   return picked ?? def;
 }
 

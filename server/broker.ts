@@ -1,14 +1,15 @@
 // Broker: owns one gateway /ws/chat socket per active conversation, so turns and status survive tab switches,
 // reloads and closed browsers. Browsers talk to it over /someclaw/ws (shared/protocol.ts).
 import type { ServerWebSocket, WebSocketHandler } from "bun";
-import { AGENT, api, chatSocket, GATEWAY, GatewayError, gatewayDown, tokenValid, truncateSession, type GatewaySession } from "./gateway";
+import { AGENT, api, chatSocket, checkToken, GATEWAY, GatewayError, gatewayDown, truncateSession, type GatewaySession } from "./gateway";
 import { appendTools, appendTurn, readTools, readTurns, save, state, truncateTools, truncateTurns } from "./state";
 import { generateTitle, TITLE_PREFIX } from "./title";
 import { onUsage, pollUsage, startUsagePoller, usage } from "./usage";
 import { anthropic, holdFor, parseLimits, parseParked, type Hold } from "../shared/limits";
 import { migrateLegacy, outboxBusy, outboxClient, OutboxError, RESUME_MARGIN_MS, retargetItems, routeMissing, toUi, unixSecs, type GwOutbox, type RunAs } from "./outbox";
 import { search } from "./search";
-import { ghCommandRan } from "./todos";
+import { cachedTodos, ghCommandRan, onTodos, setWatchers, warmTodos } from "./todos";
+import { configStatus, defaultModel, modelConfig, onConfig, onModels, refreshModels, reload, setConfigWatchers } from "./config";
 import { openAsk, Questions, questionEvent } from "./questions";
 import { joinMessages, previewText } from "../shared/attachments";
 import { issueSummary, messageIssue } from "../shared/todos";
@@ -37,9 +38,11 @@ import {
   type ProviderLimit,
   type PendingQuestion,
   type ServerMsg,
+  WS_UNAUTHORIZED,
 } from "../shared/protocol";
 
-export type Client = { token: string; sub: string | null; ua: string };
+/** unauthorized: upgraded only to tell the browser its token was rejected (WS_UNAUTHORIZED), never a client. */
+export type Client = { token: string; sub: string | null; ua: string; unauthorized?: true };
 
 type Conv = {
   id: string;
@@ -266,7 +269,7 @@ function refresh() {
         adoptRunning(r.session_id, `parked turn on the gateway (resumes ${r.resume_at ?? "?"})`, runningPrompt(r));
       }
       void refreshLimits();
-      void loadDefaultModel();
+      void refreshModels();
       for (const s of sessions) {
         forgetIfRecreated(s);
         // First sighting counts as seen: only activity after that is unread.
@@ -370,11 +373,12 @@ function backfillFirst() {
 }
 
 function unauthorized() {
+  console.warn(`broker: gateway rejected the stored token (401): ${clients.size} browser(s) told to pair again`);
   state.token = null;
   save();
   for (const ws of clients) {
     send(ws, { type: "unauthorized" });
-    ws.close(4001, "unauthorized");
+    ws.close(WS_UNAUTHORIZED, "unauthorized");
   }
 }
 
@@ -1235,7 +1239,6 @@ function recoverInflight() {
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const PARK_GRACE_MS = 60_000; // after resume_at without a resumed turn: look again
 const LIMITS_STALE_MS = 30_000;
-const DEFAULT_MODEL_STALE_MS = 5 * 60_000;
 
 let limits: Limits = { providers: [], error: null };
 let limitsAt = 0;
@@ -1285,25 +1288,9 @@ function broadcastUsage() {
   for (const ws of clients) send(ws, m);
 }
 
-let defaultModel: string | null = null;
-let defaultModelAt = 0;
-/** rocky's default provider ref (agents.rocky.model_provider), what the model picker shows as default. */
-async function loadDefaultModel(force = false) {
-  if (!state.token || (!force && Date.now() - defaultModelAt < DEFAULT_MODEL_STALE_MS)) return;
-  defaultModelAt = Date.now();
-  try {
-    const { value } = await api<{ value: unknown }>(state.token, `/api/config/prop?path=agents.${AGENT}.model_provider`);
-    const ref = typeof value === "string" && value ? value : null;
-    if (ref !== defaultModel) console.log(`broker: ${AGENT}'s default provider: ${ref ?? "none"}`);
-    defaultModel = ref;
-  } catch (e) {
-    console.error(`broker: default provider of ${AGENT}: ${msg(e)}`);
-  }
-}
-
 /** Provider ref a conversation's next turn runs on; null = unknown (default not loaded). Channel threads: the agent's
  * default (model_provider ignored there). */
-const providerOf = (id: string) => (channelOf(id) ? null : state.models[id]) ?? defaultModel;
+const providerOf = (id: string) => (channelOf(id) ? null : state.models[id]) ?? defaultModel();
 
 /** rate_limit_wait on a gateway socket: the owner gets it (maybe twice: turn frame + session event), other sockets of
  * the session as session event (turn started elsewhere: followed from now on). */
@@ -1740,7 +1727,7 @@ async function sendText(id: string, raw: string, fail: Fail, join = false): Prom
     return channelSend(c, text, fail);
   }
   if (c.status !== "running") {
-    await Promise.all([refreshLimits(), loadDefaultModel()]); // cached, refetched only when stale
+    await Promise.all([refreshLimits(), refreshModels()]); // cached, refetched only when stale
     // An outbox turn started during that await (followed here now): treated like any running turn (Enter steers it,
     // Ctrl+Enter goes after it), never a second turn on top of it.
     if ((c.status as Conv["status"]) === "running") {
@@ -1874,6 +1861,14 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
   switch (m.type) {
     case "ping":
       return; // acked in message()
+    case "reload":
+      // waits for the gateway's /health; the error text goes back as `rejected` (and to every browser in config.reload)
+      try {
+        await reload(`browser (${ws.data.ua.slice(0, 80)})`);
+      } catch (e) {
+        fail(msg(e));
+      }
+      return;
     case "draft": {
       const d = m.draft.text.trim() || m.draft.files.length ? { text: m.draft.text, files: m.draft.files } : null;
       if (d) state.drafts[m.id] = d;
@@ -1938,7 +1933,7 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       if (!text) return;
       const ro = await notListed();
       if (ro) return fail(ro);
-      await loadDefaultModel();
+      await refreshModels();
       return schedule(m.id, text, m.window, fail);
     }
 
@@ -2063,27 +2058,86 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
 
 // ---------- Bun websocket glue ----------
 
-/** Validates the browser's pairing token; the broker keeps the latest valid one to finish turns with no browser open. */
-export async function authorize(token: string | null) {
-  if (!token || !(await tokenValid(token).catch(() => false))) return false;
-  if (state.token !== token) {
+/** Validates the browser's pairing token; the broker keeps the latest valid one to finish turns with no browser open.
+ * Gateway unreachable (restarting, timeout): the token the broker already holds is trusted (it was valid last time),
+ * any other one can't be checked right now. */
+export async function authorize(token: string | null): Promise<"valid" | "invalid" | "unreachable"> {
+  if (!token) return "invalid";
+  const r = await checkToken(token);
+  if (r === "unreachable" && token === state.token) {
+    console.debug("broker: gateway unreachable, accepting the known token");
+    return "valid";
+  }
+  if (r === "valid" && state.token !== token) {
+    console.log("broker: new pairing token stored");
     state.token = token;
     save();
   }
-  return true;
+  return r;
 }
+
+// ---------- server-wide pushes: build version, issues, gateway config ----------
+
+let version = "none";
+/** Build version (hash of dist/index.html, server.ts): sent in hello, pushed to every browser when it changes. */
+export function setVersion(v: string) {
+  if (v === version) return;
+  version = v;
+  console.log(`broker: new build ${v}, telling ${clients.size} browser(s)`);
+  const m: ServerMsg = { type: "version", version: v };
+  for (const ws of clients) send(ws, m);
+}
+
+onTodos((todos) => {
+  const m: ServerMsg = { type: "todos", todos };
+  for (const ws of clients) send(ws, m);
+});
+onConfig((config) => {
+  const m: ServerMsg = { type: "config", config };
+  for (const ws of clients) send(ws, m);
+});
+onModels((models) => {
+  const m: ServerMsg = { type: "models", models };
+  for (const ws of clients) send(ws, m);
+});
+
+/** Connected browsers changed: the issue poll and the gateway config poll run only while there is one. */
+function watchersChanged() {
+  setWatchers(clients.size);
+  setConfigWatchers(clients.size);
+}
+
+/** ws upgrade data for a rejected token: open() tells the browser and closes with WS_UNAUTHORIZED. */
+export const rejected = (ua: string): Client => ({ token: "", sub: null, ua, unauthorized: true });
 
 export const websocket: WebSocketHandler<Client> = {
   open(ws: ServerWebSocket<Client>) {
+    if (ws.data.unauthorized) {
+      console.warn(`broker: browser (${ws.data.ua.slice(0, 80)}) connected with a rejected token: closing ${WS_UNAUTHORIZED}`);
+      send(ws, { type: "unauthorized" });
+      ws.close(WS_UNAUTHORIZED, "unauthorized");
+      return;
+    }
     clients.add(ws);
+    console.debug(`broker: browser connected (${clients.size} now)`);
+    send(ws, { type: "hello", version });
     send(ws, { type: "drafts", drafts: state.drafts, fresh: state.fresh });
     refresh();
     const u = usage();
     if (u.at || u.error) send(ws, { type: "usage", usage: u, limits });
     // first browser after a quiet spell: fresh numbers now, not at the next 5-min tick
     else pollUsage();
+    const config = configStatus();
+    if (config) send(ws, { type: "config", config });
+    const models = modelConfig();
+    if (models) send(ws, { type: "models", models });
+    const todos = cachedTodos();
+    if (todos) send(ws, { type: "todos", todos });
+    else warmTodos(); // pushed once loaded
+    watchersChanged();
   },
   message(ws: ServerWebSocket<Client>, raw: string | Buffer) {
+    if (ws.data.unauthorized) return;
     let m: ClientMsg;
     try {
       m = JSON.parse(String(raw));
@@ -2100,6 +2154,8 @@ export const websocket: WebSocketHandler<Client> = {
       .finally(() => send(ws, rejected ? { type: "rejected", nonce, message: rejected } : { type: "done", nonce }));
   },
   close(ws: ServerWebSocket<Client>) {
-    clients.delete(ws);
+    if (!clients.delete(ws)) return;
+    console.debug(`broker: browser disconnected (${clients.size} left)`);
+    watchersChanged();
   },
 };

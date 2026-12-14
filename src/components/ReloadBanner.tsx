@@ -1,99 +1,60 @@
 import { RefreshCw, TriangleAlert, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { ClientMsg, Delivered } from "../../shared/protocol";
 import { useTransient } from "../lib/autodismiss";
-import { api, getToken, HttpError } from "../lib/gateway";
+import { useConfigStatus } from "../lib/pushed";
+import { reloadBanner } from "../lib/reloadstatus";
 
-type ReloadStatus = {
-  pending_reload: boolean;
-  application?: { records?: { path: string[]; outcome: string; reason?: string }[] };
-};
-type Drift = { drifted: { path: string; secret?: boolean }[] };
-
-const POLL_MS = 5_000;
-const DOWN_RETRY_MS = 300; // gateway down (restarting): notice it's back right away
+type Deliver = (m: ClientMsg & Delivered, quiet?: boolean, onAck?: () => void) => Promise<void>;
 
 /**
  * Same signals as the official dashboard's ReloadBanner: config writes that only apply after a gateway reload
- * (pending_reload), and config.toml on disk differing from what the daemon loaded (drift, e.g. after a sync).
+ * (pending_reload), and config.toml on disk differing from what the daemon loaded (drift, e.g. after a sync). The
+ * server polls them and pushes `config` (shared/config.ts); the button sends `reload` over the broker socket.
  * busy: someclaw has turns running; a reload restarts the gateway, so the button waits.
  */
-export function ReloadBanner({ busy }: { busy: boolean }) {
-  const [paths, setPaths] = useState<{ pending: string[]; drifted: string[] } | null>(null);
-  const [pollError, setPollError] = useState<string | null>(null);
+export function ReloadBanner({ busy, deliver }: { busy: boolean; deliver: Deliver }) {
+  const config = useConfigStatus();
   const [dismissed, setDismissed] = useState<string | null>(null);
-  const [reloading, setReloading] = useState(false);
+  /** This page's reload: sent, acked (server waits for the gateway's /health), or none. */
+  const [mine, setMine] = useState<"sent" | "acked" | null>(null);
   const [reloadError, setReloadError] = useTransient<string>("reload");
-  const [tick, setTick] = useState(0);
 
+  // Reloads started elsewhere (other browser, POST /someclaw/reload) that failed: show their error too. The one in the
+  // first config of this page is old news.
+  const seenAt = useRef<string | null | undefined>(undefined);
+  const last = config?.reload;
   useEffect(() => {
-    let live = true;
-    let timer: Timer | undefined;
-    const poll = async () => {
-      let wait = POLL_MS;
-      if (document.visibilityState === "visible") {
-        try {
-          const [status, drift] = await Promise.all([api<ReloadStatus>("/api/config/reload-status"), api<Drift>("/api/config/drift")]);
-          if (!live) return;
-          const pending = (status.application?.records ?? []).filter((r) => r.outcome === "queued_for_reload").map((r) => r.path.join("."));
-          setPaths({
-            // pending_reload without records (older gateways): still show the banner
-            pending: status.pending_reload ? (pending.length ? [...new Set(pending)] : ["(unknown paths)"]) : [],
-            drifted: drift.drifted.map((d) => d.path + (d.secret ? " (secret)" : "")),
-          });
-          setPollError(null);
-        } catch (e) {
-          if (live) setPollError(e instanceof Error ? e.message : String(e)); // gateway down mid-reload, etc.
-          if (!(e instanceof HttpError) || e.status >= 500) wait = DOWN_RETRY_MS;
-        }
-      }
-      if (live) timer = setTimeout(poll, wait);
-    };
-    poll();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [tick]);
+    if (!last) return;
+    if (seenAt.current !== undefined && last.at !== seenAt.current && last.error) setReloadError(last.error);
+    seenAt.current = last.at;
+  }, [last?.at, last?.error]);
 
-  const run = async () => {
-    setReloading(true);
+  const run = () => {
+    setMine("sent");
     setReloadError(null);
-    try {
-      const res = await fetch("/someclaw/reload", { method: "POST", headers: { authorization: `Bearer ${getToken()}` } });
-      if (!res.ok) throw new Error(`POST /admin/reload: ${res.status} ${await res.text()}`);
-      // Wait for the new gateway instance before polling the flags again.
-      for (let i = 0; i < 300; i++) {
-        await new Promise((r) => setTimeout(r, 200));
-        const h = await fetch("/health").catch(() => null);
-        if (h?.ok) break;
-        if (i === 299) throw new Error(`gateway not healthy 60 s after reload: /health ${h ? `${h.status} ${await h.text()}` : "unreachable"}`);
-      }
-      setTick((t) => t + 1);
-    } catch (e) {
-      setReloadError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setReloading(false);
-    }
+    console.info("reload: asking the server to reload the gateway");
+    deliver({ type: "reload" }, true, () => setMine("acked")).then(
+      () => console.info("reload: gateway healthy again"),
+      (e: Error) => {
+        console.warn("reload: failed:", e.message);
+        setReloadError(e.message);
+      },
+    ).finally(() => setMine(null));
   };
 
-  const pending = paths?.pending ?? [];
-  const drifted = paths?.drifted ?? [];
-  const sig = `${pending.join(",")}|${drifted.join(",")}`;
-  if ((!pending.length && !drifted.length && !reloadError) || dismissed === sig) return null;
-
-  const text =
-    pending.length && drifted.length
-      ? "Config changed and config.toml differs from the running daemon: reload the gateway to apply"
-      : pending.length
-        ? "Config changed: reload the gateway to apply"
-        : "config.toml differs from what the daemon loaded: reload the gateway to apply";
-  const shown = [...pending, ...drifted.map((d) => `${d} (on disk)`)];
+  const running = !!mine || !!config?.reload.running;
+  const banner = reloadBanner(config);
+  const sig = `${banner?.sig ?? ""}|${reloadError ?? ""}`;
+  if ((!banner && !reloadError && !running) || dismissed === sig) return null;
+  const shown = banner?.shown ?? [];
+  const label = mine === "sent" ? "Sending…" : running ? "Reloading…" : "Reload gateway";
 
   return (
     <div className="flex shrink-0 items-start gap-2.5 border-b border-warn/25 bg-warn/[0.06] px-4 py-2.5 text-sm">
       <TriangleAlert size={16} className="mt-0.5 shrink-0 text-warn" />
       <div className="min-w-0 flex-1">
-        <p className="font-medium text-fg">{text}</p>
+        <p className="font-medium text-fg">{banner?.text ?? (running ? "Reloading the gateway, waiting for /health" : "Gateway reload failed")}</p>
         {shown.length > 0 && (
           <p className="font-mono text-xs break-words text-fg-2">
             {shown.slice(0, 4).join(" · ")}
@@ -101,16 +62,16 @@ export function ReloadBanner({ busy }: { busy: boolean }) {
           </p>
         )}
         {reloadError && <p className="font-mono text-xs break-words text-err">{reloadError}</p>}
-        {pollError && <p className="font-mono text-xs break-words text-err">{pollError}</p>}
+        {config?.error && <p className="font-mono text-xs break-words text-err">{config.error}</p>}
       </div>
       <button
         onClick={run}
-        disabled={busy || reloading}
+        disabled={busy || running}
         title={busy ? "A turn is running: reloading restarts the gateway. Wait until it's done." : "POST /admin/reload"}
         className="flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-elevated px-2.5 text-xs text-fg ring-1 ring-line-strong transition-colors hover:bg-warn/15 hover:ring-warn/40 disabled:opacity-50 disabled:hover:bg-elevated disabled:hover:ring-line-strong"
       >
-        <RefreshCw size={13} className={reloading ? "animate-spin" : ""} />
-        {reloading ? "Reloading…" : "Reload gateway"}
+        <RefreshCw size={13} className={running ? "animate-spin" : ""} />
+        {label}
       </button>
       <button onClick={() => setDismissed(sig)} title="Dismiss until something else changes" className="-mr-1 grid size-7 shrink-0 place-items-center rounded text-muted hover:bg-line-strong hover:text-fg">
         <X size={14} />
