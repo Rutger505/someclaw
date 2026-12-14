@@ -5,7 +5,7 @@ Custom ZeroClaw web UI, always agent `rocky`. Architecture, install, deploy inte
 ## Rules
 - **Merge to main**: no PRs, never commit on `main` itself: branch in a worktree `../someclaw-<name>`, commit there, then in the main checkout `git pull --ff-only && git merge --no-ff <branch> && git push`.
 - **Never edit the live checkout** (`~/.local/share/someclaw`): a dirty tree there stops updates. Work in a separate clone (`~/Source/someclaw`).
-- **Stack**: React + TypeScript + Tailwind in `src/`, bundled by Bun (`build.ts`, no Vite) into `dist/`. `server.ts` serves `dist/`, relays only `POST /api/pair` and runs the broker (`server/`), which owns all gateway traffic; `/someclaw/ws` is the browser's only persistent connection, everything the server pushes goes over it (protocol in `shared/protocol.ts`). No browser calls to the gateway API, no extra SSE/polling.
+- **Stack**: React + TypeScript + Tailwind in `src/`, bundled by Bun (`build.ts`, no Vite) into `dist/`. `server.ts` serves `dist/`, relays only `POST /api/pair` (+ CLI-only read routes `GET /someclaw/sessions…`, `server/cli.ts`) and runs the broker (`server/`), which owns all gateway traffic; `/someclaw/ws` is the browser's only persistent connection, everything the server pushes goes over it (protocol in `shared/protocol.ts`). No browser calls to the gateway API, no extra SSE/polling.
 - **Styling**: Tailwind classes only; `src/styles.css` holds just the `@theme` tokens (ZeroClaw palette, Inter/JetBrains Mono, radius scale) + base. Icons: lucide-react. Messages and composer share one column width. No hand-written CSS, no ad-hoc hex values.
 - **Errors**: show real errors in the UI (status, message), no polished copy.
 - **Not a full replacement**: anything unbuilt links to the official dashboard.
