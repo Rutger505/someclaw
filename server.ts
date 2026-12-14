@@ -145,6 +145,15 @@ Bun.serve<Client, never>({
     if (!path.includes("..")) {
       const file = Bun.file(DIST + path);
       if (await file.exists()) {
+        // The page's own version, hashed from exactly what's served (same as hashIndex): a deploy between page load and
+        // the first socket connect is then still noticed. Injected here, not in dist/, or it would change the hash.
+        if (path === "/index.html") {
+          const html = await file.text();
+          const v = Bun.hash(html).toString(36);
+          return new Response(html.replace("<head>", `<head>\n<meta name="someclaw-version" content="${v}">`), {
+            headers: { "content-type": "text/html;charset=utf-8", "cache-control": "no-cache" },
+          });
+        }
         const cache = path === "/index.html" || PUBLIC.has(path.slice(1)) ? "no-cache" : "public, max-age=31536000, immutable";
         return new Response(file, { headers: { "cache-control": cache } });
       }

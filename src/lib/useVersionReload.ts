@@ -22,11 +22,12 @@ async function ready() {
 }
 
 /** The server sends its build version over /someclaw/ws (`hello` on every connect, `version` on every build; src/lib/
- * pushed.ts). The page's own is the first real one it got ("none" = no dist/ yet: ignored); reload once it changed and
- * `idle`. */
+ * pushed.ts). The page's own is the one server.ts injected into index.html, else the first real one it got ("none" = no
+ * dist/ yet: ignored); reload once it changed and `idle`. */
 export function useVersionReload(idle: boolean) {
   const version = useServerVersion();
-  const loaded = useRef<string>(null);
+  // Version of the index.html this page came from (server.ts injects it); null on a page without it (dev, old cache).
+  const loaded = useRef<string | null>(document.querySelector<HTMLMetaElement>('meta[name="someclaw-version"]')?.content || null);
   const pending = useRef(false);
   const reloading = useRef(false);
   const idleRef = useRef(idle);
