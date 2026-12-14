@@ -17,7 +17,9 @@ export type NavAction =
   /** Issue panel of conversation `id` (null: closed). */
   | { type: "issue-view"; id: string | null }
   /** First message sent from the slot `id`: it becomes that conversation. */
-  | { type: "sent"; id: string };
+  | { type: "sent"; id: string }
+  /** A conversation got archived: leave it when it's the open one (it's gone from the sidebar). */
+  | { type: "archived"; id: string };
 
 /**
  * External thread id → someclaw's conversation id (the gateway `session_id`, a bare uuid). Agents take ids from
@@ -48,5 +50,7 @@ export function nav(s: Nav, a: NavAction): Nav {
       return s.issueView === a.id ? s : { ...s, issueView: a.id };
     case "sent":
       return s.route ? s : { ...s, route: a.id, issue: null };
+    case "archived":
+      return s.route === a.id ? initialNav(null) : s;
   }
 }
