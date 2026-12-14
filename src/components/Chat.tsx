@@ -21,6 +21,7 @@ import type { IssueState } from "../lib/todos";
 import { issueSummary, withIssue, type IssueRef } from "../../shared/todos";
 import { IssuePanel, IssueView, MessageIssue, type ScrollHandle } from "./Issue";
 import { useKeyScroll, type ScrollAction } from "../lib/scroll";
+import { normalizeThreadId } from "../lib/nav";
 
 /** stop: stops the running turn (ZeroClaw pauses its outbox: the messages after it wait). */
 export type ChatHandle = { focus: () => void; rename: () => void; stop: () => void; scroll: (action: ScrollAction, repeat: boolean) => boolean };
@@ -676,7 +677,7 @@ function UserRow({ item, reset }: { item: Extract<Item, { kind: "user" }>; reset
           <span className="flex items-center gap-1 text-xs text-accent" title={`<handoff from="${item.handoff.from}" host="${item.handoff.host}">`}>
             <Terminal size={12} /> from {({ "claude-code": "Claude Code", rocky: "Rocky" } as Record<string, string>)[item.handoff.from] ?? item.handoff.from} @ {item.handoff.host}
             {item.handoff.thread && (
-              <a href={`#${encodeURIComponent(item.handoff.thread)}`} className="flex items-center gap-1 hover:underline">
+              <a href={`#${encodeURIComponent(normalizeThreadId(item.handoff.thread))}`} className="flex items-center gap-1 hover:underline">
                 · <CornerDownRight size={12} /> source thread
               </a>
             )}

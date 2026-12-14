@@ -19,6 +19,16 @@ export type NavAction =
   /** First message sent from the slot `id`: it becomes that conversation. */
   | { type: "sent"; id: string };
 
+/**
+ * External thread id → someclaw's conversation id (the gateway `session_id`, a bare uuid). Agents take ids from
+ * `sessions_current`, which returns the full gateway session key `gw_<uuid>`; opened as-is that's a second conversation
+ * (duplicate sidebar row, broker state under the bogus id). Strips one leading `gw_`; channel ids (`whatsapp_…`) pass.
+ */
+export const normalizeThreadId = (id: string): string => (id.startsWith("gw_") ? id.slice(3) : id);
+
+/** Conversation id from a URL hash (`#<id>`, `#gw_<id>`); null: no hash, the new-conversation slot. */
+export const routeFromHash = (hash: string): string | null => normalizeThreadId(decodeURIComponent(hash.replace(/^#/, ""))) || null;
+
 export const initialNav = (route: string | null): Nav => ({ route, issue: null, issueView: null });
 
 export function nav(s: Nav, a: NavAction): Nav {

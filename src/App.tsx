@@ -12,7 +12,7 @@ import { ReloadBanner } from "./components/ReloadBanner";
 import { groups } from "./lib/groups";
 import { useIssue, useTodos } from "./lib/todos";
 import type { IssueRef } from "../shared/todos";
-import { initialNav, nav } from "./lib/nav";
+import { initialNav, nav, routeFromHash } from "./lib/nav";
 import { useQuestionAlerts } from "./lib/notify";
 
 export const DASHBOARD_URL = "https://zeroclaw.homelab.rutgerpronk.com";
@@ -38,7 +38,15 @@ export function App() {
 /** Tailwind md: the sidebar docks beside the chat instead of overlaying it. */
 const wideQuery = matchMedia("(min-width: 768px)");
 
-const hashId = () => decodeURIComponent(location.hash.slice(1)) || null;
+/** Open conversation from the hash; a `gw_<id>` hash (gateway session key) is rewritten in place to the bare id. */
+const hashId = () => {
+  const id = routeFromHash(location.hash);
+  if (id && decodeURIComponent(location.hash.slice(1)) !== id) {
+    console.debug(`someclaw: hash ${location.hash} → #${id}`);
+    history.replaceState(history.state, "", `#${encodeURIComponent(id)}`);
+  }
+  return id;
+};
 
 function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
   // route, picked issue, issue panel: one reducer (src/lib/nav.ts), so "new" resets them together
