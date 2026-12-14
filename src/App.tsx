@@ -95,15 +95,6 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
     closeOverlay();
     requestAnimationFrame(() => chat.current?.focus());
   };
-  /** Archiving the open conversation leaves it for the blank slot: it's hidden from the sidebar, so anything sent
-   * there afterwards would land out of sight. */
-  const setArchived = (id: string, archived: boolean) => {
-    send({ type: "archive", id, archived });
-    if (archived && id === route) {
-      console.info(`archived the open conversation ${id}: back to the new-conversation slot`);
-      go({ type: "archived", id });
-    }
-  };
   /** Like a new conversation, with the issue as context; the composer gets the focus. */
   const openIssue = (ref: IssueRef) => {
     go({ type: "issue", ref });
@@ -157,7 +148,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
         return;
       }
       case "archive":
-        if (conv) setArchived(conv.id, !conv.archived);
+        if (conv) send({ type: "archive", id: conv.id, archived: !conv.archived });
         return;
       case "rename":
         return chat.current?.rename();
@@ -216,7 +207,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
             openId={openId}
             onOpen={open}
             onNew={openNew}
-            onArchive={setArchived}
+            onArchive={(id, archived) => send({ type: "archive", id, archived })}
             onHelp={() => setHelp(true)}
             todos={todos}
             issueOpen={route ? null : issue}

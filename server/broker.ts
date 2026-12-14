@@ -432,7 +432,10 @@ function busyHere(id: string) {
 /** session_appended (zeroclaw-patches 0015): ZeroClaw appended a cron run's exchange to this conversation. */
 function appended(id: string, m: GatewayEvent) {
   console.log(`broker: ${id}: ${m.source ?? "?"} appended ${m.messages ?? "?"} message(s) (job ${m.job_id ?? "?"})`);
-  unarchiveOnActivity(id, `${m.source ?? "?"} appended`);
+  if (id in state.archived) {
+    delete state.archived[id]; // new activity: back in the list
+    save();
+  }
   void refresh();
   void pushSnapshot(id).catch((e) => console.error(`broker: snapshot ${id}:`, msg(e)));
 }
@@ -1603,7 +1606,6 @@ async function holdMessage(id: string, text: string, hold: Hold, join: boolean, 
 
 /** "Send at the next session / weekly reset" with usage left: an outbox item with send_at. Anthropic only. */
 async function schedule(id: string, text: string, window: string, fail: Fail) {
-  unarchiveOnActivity(id, "scheduled message");
   const provider = providerOf(id);
   const refuse = (why: string) => void fail(`schedule: ${why}`);
   if (!anthropic(provider)) return refuse(`runs on ${provider}: Anthropic usage resets don't apply to it`);
@@ -1716,7 +1718,6 @@ async function sendText(id: string, raw: string, fail: Fail, join = false): Prom
   if (id === state.fresh) rotateFresh();
   const ro = await notListed();
   if (ro) return void fail(ro);
-  unarchiveOnActivity(id, "new message");
   const c = conv(id);
   const channel = channelOf(id);
   // Turn just ended (loading history): injecting now would land after `done`. Wait it out, then start a turn.
@@ -1797,7 +1798,6 @@ async function enqueue(id: string, raw: string, fail: Fail): Promise<string | un
   if (id === state.fresh) rotateFresh();
   const ro = await notListed();
   if (ro) return void fail(ro);
-  unarchiveOnActivity(id, "new message");
   const c = conv(id);
   // idle: sendText without join, so at a rate-limit hold it's its own held message (Ctrl+Enter, handoffs)
   if (c.status !== "running" && !c.finishing && !runningElsewhere.has(id)) return sendText(id, text, fail);
@@ -1834,12 +1834,6 @@ function setArchived(id: string, archived: boolean, who: string) {
   else delete state.archived[id];
   save();
   broadcastList();
-}
-
-/** New activity (own message, handoff, cron run) on an archived conversation: back in the list, so it never lands
- * hidden (e.g. a tab still open on it after archiving elsewhere). */
-function unarchiveOnActivity(id: string, reason: string) {
-  if (id in state.archived) setArchived(id, false, `${reason}, was archived`);
 }
 
 /** POST /someclaw/archive (dev-env bin/someclaw-thread archive/unarchive): the browser's `archive` message over HTTP.
