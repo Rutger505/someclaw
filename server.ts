@@ -9,6 +9,7 @@ import { download, upload } from "./server/uploads";
 import { issue, setIssueState, todos } from "./server/todos";
 import { flush } from "./server/state";
 import * as pairing from "./server/pairing";
+import * as cli from "./server/cli";
 
 const PORT = Number(process.env.PORT ?? 42618);
 const DIST = `${import.meta.dir}/dist`;
@@ -113,6 +114,13 @@ Bun.serve<Client, never>({
         return Response.json({ error: 'expected {"id": "<id>", "archived": true | false}' }, { status: 400 });
       const r = await archive(body.id, body.archived, req.headers.get("user-agent") ?? "?");
       return "error" in r ? Response.json({ error: r.error }, { status: r.status }) : Response.json(r);
+    }
+
+    // Read-only session routes for dev-env bin/someclaw-thread list/show/wait (server/cli.ts), same token as send.
+    if (cli.isCliPath(url.pathname)) {
+      if (req.method !== "GET") return new Response("method not allowed\n", { status: 405 });
+      if ((await authorize(bearer(req))) !== "valid") return new Response("unauthorized: pair again", { status: 401 });
+      return cli.relay(url, bearer(req));
     }
 
     if (url.pathname === "/someclaw/upload" && req.method === "POST") return upload(req);
