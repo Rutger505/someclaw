@@ -51,3 +51,19 @@ test("groups: issue conversations live under their issue, numbered after the act
   // no todos (yet): every issue conversation still sits under its issue
   expect(groups(list, null).active.map((c) => c.id)).toEqual(["plain"]);
 });
+
+test("groups: repos and issues with the most active threads come first, Ctrl+Shift numbers follow", () => {
+  const todos: Todos = { at: "", total: 4, truncated: false, repos: [{ repo: "o/a", updatedAt: "", issues: [todo(1), todo(2)] }, { repo: "o/b", updatedAt: "", issues: [todo(7), todo(8)] }] };
+  const list = [
+    conv("a1", { archived: false, issue: ref("o/a", 1), unread: true }),
+    conv("b8-run", { archived: false, issue: ref("o/b", 8), status: "running" }),
+    conv("b8-unread", { archived: false, issue: ref("o/b", 8), unread: true }),
+    conv("b7-idle", { archived: false, issue: ref("o/b", 7) }),
+  ];
+  const g = groups(list, todos);
+  expect(g.issues.map((r) => [r.repo, r.issues.map((i) => [i.ref.number, i.k])])).toEqual([
+    ["o/b", [[8, 1], [7, 2]]],
+    ["o/a", [[1, 3], [2, 4]]],
+  ]);
+  expect(g.numbered.map((c) => c.id)).toEqual(["b8-run", "b8-unread", "b7-idle", "a1"]);
+});

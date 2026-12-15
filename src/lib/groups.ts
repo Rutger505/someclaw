@@ -35,14 +35,13 @@ export function groups(list: Conversation[] | null, todos: Todos | null = null) 
 
   // Listed issues in todos order; issues that only have conversations go after them, in their repo (or a new one).
   const repos = new Map<string, IssueEntry[]>();
-  let k = 0;
   for (const r of todos?.repos ?? [])
     repos.set(
       r.repo,
       r.issues.map((i) => {
         const key = issueKey(r.repo, i.number);
         refs.delete(key);
-        return { ref: { repo: r.repo, number: i.number, title: i.title, url: i.url }, todo: i, k: ++k <= 9 ? k : null, threads: byIssue.get(key) ?? [] };
+        return { ref: { repo: r.repo, number: i.number, title: i.title, url: i.url }, todo: i, k: null, threads: byIssue.get(key) ?? [] };
       }),
     );
   for (const [key, ref] of refs) {
@@ -50,7 +49,15 @@ export function groups(list: Conversation[] | null, todos: Todos | null = null) 
     entries.push({ ref, todo: null, k: null, threads: byIssue.get(key)! });
     repos.set(ref.repo, entries);
   }
-  const issues: IssueRepo[] = [...repos].map(([repo, issues]) => ({ repo, issues }));
+  // Busiest first: repos by active-thread count, issues within a repo too; stable sort keeps the todos order on ties.
+  const busy = (e: IssueEntry) => e.threads.filter(needsAttention).length;
+  const repoBusy = (r: IssueRepo) => r.issues.reduce((n, e) => n + busy(e), 0);
+  const issues: IssueRepo[] = [...repos]
+    .map(([repo, list]) => ({ repo, issues: [...list].sort((a, b) => busy(b) - busy(a)) }))
+    .sort((a, b) => repoBusy(b) - repoBusy(a));
+  // Ctrl+Shift+1-9 follow the displayed order (listed issues only)
+  let k = 0;
+  for (const r of issues) for (const e of r.issues) if (e.todo) e.k = ++k <= 9 ? k : null;
   const threads = issues.flatMap((r) => r.issues.flatMap((i) => i.threads));
   return { active, issues, threads, surfaced, archived, numbered: [...active, ...threads].slice(0, 9) };
 }
