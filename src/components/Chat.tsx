@@ -600,8 +600,8 @@ function useCacheWarning(items: Item[], snap: Snapshot | null, channel: string |
   const picked = channel ? null : (snap?.model ?? null);
   // null until the server pushed models (or the page-load cache had them): no hint yet
   const ttl = useMemo(() => {
-    // Claude Code sets its own cache lifetime, not in ZeroClaw's provider config
-    if (claude) return { secs: DEFAULT_TTL_SECS, note: "Claude Code: assumed Anthropic default 5m" };
+    // Claude Code sets its own cache lifetime (1h writes seen in result usage.cache_creation), not ZeroClaw's provider config
+    if (claude) return { secs: 3600, note: "Claude Code: 1h cache writes" };
     if (!models) return null;
     if (models.error && !models.options.length) return { secs: DEFAULT_TTL_SECS, note: `config unreadable (${models.error}): Anthropic default 5m` };
     const ref = picked ?? models.defaultRef;

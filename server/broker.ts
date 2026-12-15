@@ -836,8 +836,12 @@ function engineOf(id: string): Engine {
 }
 
 /** `engine` message: only for a conversation without messages and nothing running; also the default for new ones. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function setEngine(id: string, engine: Engine, who: string, fail: Fail) {
   if (engine !== "zeroclaw" && engine !== "claude") return fail(`engine: unknown engine ${JSON.stringify(engine)}`);
+  // the Agent SDK uses the conversation id as its session id, which must be a UUID
+  if (engine === "claude" && !UUID_RE.test(id)) return fail(`engine: claude needs a UUID conversation id, got ${id}`);
   const c = convs.get(id);
   const used = !!session(id)?.message_count || !!claudeStore.get(id)?.message_count || (c && c.status !== "idle") || outboxes.has(id);
   if (used) return fail(`engine: conversation ${id} already has messages, its engine is fixed`);
