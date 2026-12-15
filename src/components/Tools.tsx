@@ -1,25 +1,18 @@
 import { Check, ChevronDown, Circle, ListTodo, Wrench, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { PlanEntry, Subagent, Tool } from "../lib/items";
+import { brief } from "../lib/toolbrief";
 
 const ROW = 24; // px, every row is h-6 so the ticker can scroll by whole rows
 const VISIBLE = 3;
 
-const brief = (args: unknown) => {
-  if (args && typeof args === "object") {
-    const a = args as Record<string, unknown>;
-    const main = a.command ?? a.path ?? a.pattern ?? a.query ?? a.url ?? a.prompt;
-    if (typeof main === "string") return main;
-  }
-  return JSON.stringify(args);
-};
 
 /**
  * A run of tool calls. Collapsed: a 3-row window that slides up as calls arrive (no manual scroll),
- * latest at the bottom; a spawn_subagent call is a row like any other, with a still-running subagent's plan and
+ * latest at the bottom; a subagent call (spawn_subagent, Claude Code's Agent/Task) is a row like any other, with a still-running subagent's plan and
  * steps shown under the window until its subagent_end. Clicking a row expands the group
  * with that call opened; the header toggles the group. Expanded: every call, each opening to args + output,
- * a spawn_subagent call with its subagent's plan and steps (a nested tool group) indented under it.
+ * a subagent call with its subagent's plan and steps (a nested tool group) indented under it.
  */
 export function ToolGroup({ tools, live }: { tools: Tool[]; live: boolean }) {
   const [open, setOpen] = useState(false);
@@ -103,7 +96,7 @@ function ToolLine({ t, live, onClick }: { t: Tool; live: boolean; onClick: () =>
     >
       <Status t={t} live={live} />
       <span className="shrink-0 text-accent-light">{t.name}</span>
-      <span className="truncate text-faint">{brief(t.args)}</span>
+      <span className="truncate text-faint">{brief(t.name, t.args)}</span>
     </button>
   );
 }
@@ -123,7 +116,7 @@ function ToolDetails({ t, live, focused }: { t: Tool; live: boolean; focused: bo
       <summary className="-mx-2 flex h-6 cursor-pointer list-none items-center gap-2 rounded-md px-2 text-fg-2 hover:bg-elevated hover:text-fg">
         <Status t={t} live={live} />
         <span className="shrink-0 text-accent-light">{t.name}</span>
-        <span className="truncate text-faint">{brief(t.args)}</span>
+        <span className="truncate text-faint">{brief(t.name, t.args)}</span>
       </summary>
       {open && (
         <pre className="my-1 max-h-80 overflow-auto whitespace-pre-wrap rounded-md bg-code px-3 py-2 text-fg-2">
@@ -146,7 +139,7 @@ function subPlan(sub: Subagent): PlanEntry[] | null {
   }));
 }
 
-/** What a spawn_subagent call's subagent did, nested under it: its plan, then its steps as a regular tool group.
+/** What a subagent call's (spawn_subagent, Agent/Task) subagent did, nested under it: its plan, then its steps as a regular tool group.
  * Its own running state: until subagent_end, while the turn is live. */
 function SubagentSteps({ sub, live }: { sub: Subagent; live: boolean }) {
   const running = live && !sub.ended;

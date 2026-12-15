@@ -3,7 +3,7 @@ import { assistantParts, parseHandoff, parseResume, toolResult, type CronJob, ty
 import { errorText } from "../../shared/frames";
 import type { Snapshot } from "./broker";
 
-/** Steps of a spawn_subagent call (subagent_event frames). ended: subagent_end seen; truncated: broker hit its limit. */
+/** Steps of a subagent call (spawn_subagent; Claude Code: Agent/Task), from subagent_event frames keyed by parent_call_id. ended: subagent_end seen; truncated: broker hit its limit. */
 export type Subagent = { steps: Tool[]; ended: boolean; success?: boolean; error?: string | null; truncated?: number };
 export type Tool = { id: string; name: string; args: unknown; output?: string; sub?: Subagent };
 export type PlanEntry = { content: string; activeForm?: string; status: string };
@@ -88,6 +88,9 @@ function addEvent(items: Item[], e: GatewayEvent, live: boolean) {
         const q = items.findLast((x) => x.kind === "ask");
         if (q?.kind === "ask" && q.open) Object.assign(q, { open: false, outcome: String(e.output ?? "") });
       }
+      // Claude Code: one ask per question of the call (request_id "<tool_use_id>#<i>"); still open = not answered
+      if (e.name === "AskUserQuestion" && e.id)
+        for (const q of items) if (q.kind === "ask" && q.open && q.requestId.startsWith(`${e.id}#`)) Object.assign(q, { open: false, outcome: String(e.output ?? "") });
       const group = items.findLast((x) => x.kind === "tools");
       const t = group?.tools.findLast((t) => (e.id ? t.id === e.id : t.name === e.name && t.output === undefined));
       if (t) t.output = String(e.output ?? "");
@@ -123,7 +126,7 @@ function addEvent(items: Item[], e: GatewayEvent, live: boolean) {
   }
 }
 
-/** Nests a subagent step under its spawn_subagent call; no such call (anywhere in items): ignored. */
+/** Nests a subagent step under its parent call (parent_call_id: spawn_subagent, Agent, Task); no such call (anywhere in items): ignored. */
 function addSubagentEvent(items: Item[], e: GatewayEvent) {
   const ev = e.event as GatewayEvent | undefined;
   if (!ev || typeof ev !== "object") return;

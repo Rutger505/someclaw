@@ -89,3 +89,39 @@ test("user message with an <issue> block: item.issue set, text without the block
   expect(user?.kind === "user" && user.issue).toMatchObject({ repo: detail.repo, number: 7, title: detail.title, url: detail.url });
   expect(user?.kind === "user" && user.issue?.context).toContain("Steps:\n1. open");
 });
+
+test("claude: Agent call nests its subagent steps + TodoWrite plan; queued user frame is a next-turn steer", () => {
+  const items = buildItems(snap({
+    turn: [
+      { type: "user", content: "do it" },
+      { type: "tool_call", id: "toolu_a", name: "Agent", args: { description: "Explore", prompt: "look" } },
+      sub({ type: "tool_call", id: "toolu_t", name: "TodoWrite", args: { todos: [{ content: "Read", status: "in_progress", activeForm: "Reading" }] } }, "toolu_a"),
+      sub({ type: "tool_call", id: "toolu_b", name: "Bash", args: { command: "ls" } }, "toolu_a"),
+      sub({ type: "tool_result", id: "toolu_b", name: "Bash", output: "x" }, "toolu_a"),
+      sub({ type: "subagent_end", success: true }, "toolu_a"),
+      { type: "user", content: "later", steer: true, next_turn: true, uuid: "u1" },
+    ],
+  }));
+  const agent = tools(items).find((t) => t.name === "Agent")!;
+  expect(agent.sub?.steps.map((s) => s.name)).toEqual(["TodoWrite", "Bash"]);
+  expect(agent.sub?.ended).toBe(true);
+  expect((agent.sub?.steps[0]!.args as { todos: unknown[] }).todos).toHaveLength(1);
+  const last = items.at(-1)!;
+  expect(last).toMatchObject({ kind: "user", text: "later", steer: true, nextTurn: true });
+});
+
+test("claude: AskUserQuestion tool result closes its still-open questions", () => {
+  const items = buildItems(snap({
+    turn: [
+      { type: "tool_call", id: "toolu_q", name: "AskUserQuestion", args: { questions: [{ question: "A?" }, { question: "B?" }] } },
+      { type: "ask_user", request_id: "toolu_q#0", question: "A?", choices: ["x", "y"] },
+      { type: "ask_user_answered", request_id: "toolu_q#0", answer: "x" },
+      { type: "ask_user", request_id: "toolu_q#1", question: "B?", choices: [] },
+      { type: "tool_result", id: "toolu_q", name: "AskUserQuestion", output: "The user did not answer" },
+    ],
+  }));
+  const asks = items.filter((x) => x.kind === "ask");
+  expect(asks).toHaveLength(2);
+  expect(asks[0]).toMatchObject({ open: false, answer: "x" });
+  expect(asks[1]).toMatchObject({ open: false, outcome: "The user did not answer" });
+});

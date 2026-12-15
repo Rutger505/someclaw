@@ -1,4 +1,4 @@
-import { Archive, ArchiveRestore, Bell, BellOff, CalendarClock, ChevronRight, ListOrdered, CircleAlert, CircleCheck, CircleHelp, Clock, ExternalLink, Keyboard, Loader, MessageCircle, Plus, RefreshCw, Search as SearchIcon, X } from "lucide-react";
+import { Archive, ArchiveRestore, Bell, BellOff, CalendarClock, ChevronRight, ListOrdered, CircleAlert, CircleCheck, CircleHelp, Clock, ExternalLink, Keyboard, Loader, MessageCircle, Plus, RefreshCw, Search as SearchIcon, SquareTerminal, X } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useReducer, useRef, useState } from "react";
 import type { Conversation, Limits, SearchHit, Usage } from "../../shared/protocol";
 import type { IssueRef } from "../../shared/todos";
@@ -460,9 +460,10 @@ function Row({ c, n, open, onOpen, onArchive }: { c: Conversation; n: number | n
         {n}
       </span>
       <span className={`flex-1 truncate ${c.unread ? "font-medium text-fg" : ""}`}>{convTitle(c)}</span>
-      {(c.channel || needsAttention(c)) && (
+      {(c.channel || c.engine === "claude" || needsAttention(c)) && (
         <span className="flex shrink-0 items-center gap-1.5 group-hover:hidden">
           {c.channel && <MessageCircle size={14} className="text-muted" />}
+          {c.engine === "claude" && <SquareTerminal size={13} className="text-faint" aria-label="Claude Code" />}
           <StatusIcon c={c} />
         </span>
       )}
