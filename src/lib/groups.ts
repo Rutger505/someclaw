@@ -49,8 +49,8 @@ export function groups(list: Conversation[] | null, todos: Todos | null = null) 
     entries.push({ ref, todo: null, k: null, threads: byIssue.get(key)! });
     repos.set(ref.repo, entries);
   }
-  // Busiest first: repos by active-thread count, issues within a repo too; stable sort keeps the todos order on ties.
-  const busy = (e: IssueEntry) => e.threads.filter(needsAttention).length;
+  // Busiest first: repos by open (non-archived) thread count, issues within a repo too; stable sort keeps the todos order on ties.
+  const busy = (e: IssueEntry) => e.threads.length;
   const repoBusy = (r: IssueRepo) => r.issues.reduce((n, e) => n + busy(e), 0);
   const issues: IssueRepo[] = [...repos]
     .map(([repo, list]) => ({ repo, issues: [...list].sort((a, b) => busy(b) - busy(a)) }))
