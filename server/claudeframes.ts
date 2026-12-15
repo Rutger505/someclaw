@@ -32,7 +32,7 @@ const callInput = (u: Record<string, unknown>) => num(u.input_tokens) + num(u.ca
 export class Translator {
   /** tool_use id -> name, for tool_result frames (they carry only the id). */
   private names = new Map<string, string>();
-  /** Text streamed since the last tool call: a tool call after it drops it (chunk_reset), like ZeroClaw's narration. */
+  /** Text streamed since the last tool call. */
   private streamed = "";
   /** Message ids whose text arrived as stream deltas: their full text blocks are not shown again. */
   private streamedIds = new Set<string>();
@@ -125,7 +125,6 @@ export class Translator {
         out.push({ type: "subagent_event", parent_call_id: parent, event: call });
         continue;
       }
-      if (this.streamed) out.push({ type: "chunk_reset" });
       this.streamed = "";
       out.push(call);
       const todos = (args as { todos?: unknown }).todos;

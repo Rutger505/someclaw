@@ -125,3 +125,26 @@ test("claude: AskUserQuestion tool result closes its still-open questions", () =
   expect(asks[0]).toMatchObject({ open: false, answer: "x" });
   expect(asks[1]).toMatchObject({ open: false, outcome: "The user did not answer" });
 });
+
+const call = (id: string): GatewayEvent => ({ type: "tool_call", id, name: "Bash", args: {} });
+const result = (id: string): GatewayEvent => ({ type: "tool_result", id, name: "Bash", output: id });
+const narrated: GatewayEvent[] = [{ type: "chunk", content: "Looking" }, call("a"), call("b"), result("a"), result("b"), { type: "chunk", content: "Now fixing" }, call("c"), result("c")];
+const shape = (items: Item[]) => items.map((x) => (x.kind === "tools" ? x.tools.map((t) => `${t.id}=${t.output}`).join() : "text" in x ? x.text : x.kind));
+
+test("text between tool calls stays and splits them into batches, live and from the tool log", () => {
+  const live = buildItems(snap({ turn: [...narrated, { type: "chunk", content: "Done" }, { type: "done", full_response: "Done", time: "t" }] }));
+  expect(shape(live)).toEqual(["Looking", "a=a,b=b", "Now fixing", "c=c", "Done"]);
+  expect(live[0]).toMatchObject({ step: true });
+  expect(live[0]).not.toHaveProperty("sent");
+  expect(live.at(-1)).toMatchObject({ sent: "t" });
+  const stored = buildItems(snap({ history: [{ role: "user", content: "go" }, { role: "assistant", content: "Done" }] as Snapshot["history"], tools: [{ at: 1, events: narrated }] }));
+  expect(shape(stored)).toEqual(["go", "Looking", "a=a,b=b", "Now fixing", "c=c", "Done"]);
+});
+
+test("reply that never streamed still shows after narration", () => {
+  expect(shape(buildItems(snap({ turn: [...narrated, { type: "done", full_response: "Done" }] }))).at(-1)).toBe("Done");
+});
+
+test("blank text doesn't split a batch, a late result finds its call in an earlier one", () => {
+  expect(shape(buildItems(snap({ turn: [call("a"), { type: "chunk", content: "\n\n" }, call("b"), { type: "chunk", content: "Next" }, call("c"), result("a")] })))).toEqual(["a=a,b=undefined", "Next", "c=undefined"]);
+});

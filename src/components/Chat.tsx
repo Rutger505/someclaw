@@ -711,7 +711,7 @@ function RowBody({ item, reset, onAnswer }: RowProps) {
         <div className="group max-w-full">
           <Markdown text={item.text} />
           {item.live && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-sm bg-accent align-middle" />}
-          {!item.live && <Actions text={item.text} reset={reset} turn={item.turn} sent={item.sent} />}
+          {!item.live && !item.step && <Actions text={item.text} reset={reset} turn={item.turn} sent={item.sent} />}
         </div>
       );
     case "cron": {
