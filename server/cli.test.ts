@@ -65,3 +65,20 @@ test("relay: unreachable gateway = 502", async () => {
   const res = await relay(new URL("http://someclaw/someclaw/sessions"), "tok", "http://127.0.0.1:1");
   expect(res.status).toBe(502);
 });
+
+test("relay merges claude threads into the lists and answers their messages", async () => {
+  const local = {
+    sessions: () => [{ session_id: "c1", engine: "claude" }],
+    running: () => [],
+    messages: (id: string) => (id === "c1" ? { session_id: "c1", messages: [{ role: "user", content: "hi" }] } : null),
+  };
+  const gw2 = Bun.serve({ port: 0, fetch: (req) => (new URL(req.url).pathname === "/api/sessions" ? Response.json({ sessions: [{ session_id: "g1" }] }) : Response.json({ sessions: [] })) });
+  try {
+    const at = (p: string) => relay(new URL(`http://someclaw${p}`), "tok", `http://127.0.0.1:${gw2.port}`, local);
+    expect(await (await at("/someclaw/sessions")).json()).toEqual({ sessions: [{ session_id: "g1" }, { session_id: "c1", engine: "claude" }] });
+    expect(await (await at("/someclaw/sessions/running")).json()).toEqual({ sessions: [] });
+    expect(await (await at("/someclaw/sessions/c1/messages")).json()).toEqual({ session_id: "c1", messages: [{ role: "user", content: "hi" }] });
+  } finally {
+    gw2.stop(true);
+  }
+});
