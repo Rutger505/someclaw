@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ClientMsg, Delivered, Conversation, GatewayEvent, ServerMsg, ToolLog, HistoryMessage, TurnModel, Usage, Limits, SearchResult } from "../../shared/protocol";
+import type { ClientMsg, Delivered, Engine, Conversation, GatewayEvent, ServerMsg, ToolLog, HistoryMessage, TurnModel, Usage, Limits, SearchResult } from "../../shared/protocol";
 import { WS_UNAUTHORIZED } from "../../shared/protocol";
 import { getToken } from "./gateway";
 import { ACK_MS, closeReason, connectTimeout, PING_ACK_MS, PING_MS, retryDelay } from "./reconnect";
@@ -11,7 +11,9 @@ import { useExpiry } from "./autodismiss";
 import { disconnectDrafts, remoteDraft, setDrafts } from "./drafts";
 
 /** stale: from the page-load cache (src/lib/cache.ts), the broker's fresh one hasn't arrived yet. */
-export type Snapshot = { stale?: true } & { id: string; history: HistoryMessage[]; tools: ToolLog[]; turns: TurnModel[]; turn: GatewayEvent[]; historyError: string | null; model: string | null };
+export type Snapshot = { stale?: true } & { id: string; history: HistoryMessage[]; tools: ToolLog[]; turns: TurnModel[]; turn: GatewayEvent[]; historyError: string | null; model: string | null;
+  /** Absent in page-load caches of older versions (= zeroclaw). */
+  engine?: Engine };
 export type Link = "connecting" | "open" | "closed";
 export type Search = { q: string; results: SearchResult[]; error: string | null; loading: boolean };
 

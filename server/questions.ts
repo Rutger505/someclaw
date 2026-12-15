@@ -16,14 +16,17 @@ export function openAsk(turn: GatewayEvent[]): GatewayEvent | null {
   for (const e of turn) {
     if (e.type === "ask_user") open = e;
     else if (e.type === "ask_user_answered" && open && e.request_id === open.request_id) open = null;
-    else if (e.type === "tool_result" && e.name === "ask_user") open = null; // timed out / failed
+    else if (e.type === "tool_result" && ASK_TOOLS.has(String(e.name))) open = null; // timed out / failed (claude engine: denied)
   }
   return open;
 }
 
+/** Tools whose call asks the user: ZeroClaw's ask_user, Claude Code's AskUserQuestion (claude engine). */
+const ASK_TOOLS = new Set(["ask_user", "AskUserQuestion"]);
+
 /** Events that can open or close a question. */
 export const questionEvent = (e: GatewayEvent) =>
-  e.type === "ask_user" || e.type === "ask_user_answered" || (e.type === "tool_result" && e.name === "ask_user");
+  e.type === "ask_user" || e.type === "ask_user_answered" || (e.type === "tool_result" && ASK_TOOLS.has(String(e.name)));
 
 export type Change = { id: string; kind: "asked" | "cleared"; q: PendingQuestion };
 

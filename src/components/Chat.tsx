@@ -13,6 +13,8 @@ import { Markdown } from "./Markdown";
 import { convTitle, IconButton, StatusIcon } from "./Sidebar";
 import { Plan, ToolGroup } from "./Tools";
 import { ModelSelector } from "./ModelSelector";
+import { EngineBadge, EngineSelector } from "./EngineSelector";
+import { engineState } from "../lib/engine";
 import { useModels } from "../lib/pushed";
 import { cacheState, DEFAULT_TTL_SECS, ttlSecs } from "../lib/promptcache";
 import { clipboardFiles, Editor, type EditorHandle } from "./Editor";
@@ -85,6 +87,9 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const historyLen = snap?.id === id ? snap.history.length : 0;
   /** Channel thread (WhatsApp): messages go into it, replies stay here (zeroclaw-patches 0016). */
   const channel = conv?.channel ?? null;
+  /** claude: runs on Claude Code inside someclaw: no outbox, schedule, holds, reset or model pick (the server refuses them). */
+  const { engine, editable: engineEditable } = engineState(channel, snap?.id === id ? snap : null, conv);
+  const claude = engine === "claude";
   const scrollLog = useKeyScroll(log, stick);
   const issuePanel = useRef<ScrollHandle>(null);
 
@@ -228,7 +233,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   // This conversation's provider is limited (Anthropic window for anthropic.*, ZeroClaw 429 per provider): the broker
   // holds new messages until the reset. Not memoized: a reset passing (before the next poll) counts on the next render.
   const provider = useProvider(channel ? null : snap?.id === id ? snap.model : null);
-  const hold = holdFor(provider, usage?.windows ?? [], limits?.providers ?? []);
+  const hold = claude ? null : holdFor(provider, usage?.windows ?? [], limits?.providers ?? []);
   const full = hold && { label: hold.source === "usage" ? (hold.label ?? hold.window ?? "usage") : `${hold.provider} rate`, at: hold.at };
   // slash commands: ZeroClaw (channel threads) or someclaw (gateway ones) handles them, no LLM call, never queued
   const plain = !files.length && !issue;
@@ -236,7 +241,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const queues = !running && !!full && !command;
   /** Messages in the outbox already: Enter steers, i.e. joins the last one (one turn); Ctrl+Enter its own turn. */
   const joins = queues && !!(conv?.outbox?.items.length || conv?.scheduled.length);
-  const cache = useCacheWarning(items, snap?.id === id ? snap : null, channel);
+  const cache = useCacheWarning(items, snap?.id === id ? snap : null, channel, claude);
   const cold = !running && !queues && !command && cache;
   /** Puts held-back text back in the composer (cancel / edit), before what's typed there. */
   const restore = (texts: string[]) => setDraft((d) => [...texts, d].filter((x) => x.trim()).join("\n\n"));
@@ -246,7 +251,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const [scheduling, setScheduling] = useState(false);
   /** Usage windows a message can be scheduled for: the next session (5 h) and weekly reset. Anthropic conversations only. */
   const resets = (usage?.windows ?? []).filter((w) => w.key === "five_hour" || w.key === "seven_day");
-  const schedulable = anthropic(provider);
+  const schedulable = !claude && anthropic(provider);
 
   /** Idle: starts a turn (or queues it while a usage window is full, joined into the last held message). While rocky
    * works: steers it. `after`: its own turn, after this turn / after the reset. window: at that usage window's next reset. */
@@ -338,7 +343,8 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             <CircleDot size={17} />
           </IconButton>
         )}
-        {!channel && <ModelSelector value={snap?.id === id ? snap.model : null} onChange={(ref) => send({ type: "model", id, ref })} />}
+        {!channel && (engineEditable ? <EngineSelector value={engine} onChange={(e) => send({ type: "engine", id, engine: e })} /> : <EngineBadge engine={engine} />)}
+        {!channel && !claude && <ModelSelector value={snap?.id === id ? snap.model : null} onChange={(ref) => send({ type: "model", id, ref })} />}
         {conv && (
           <IconButton onClick={() => send({ type: "archive", id, archived: !conv.archived })} title={conv.archived ? "Unarchive (Ctrl+Shift+E)" : "Archive (Ctrl+Shift+E)"}>
             {conv.archived ? <ArchiveRestore size={17} /> : <Archive size={17} />}
@@ -371,9 +377,9 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 item={item}
                 anchor={"at" in item ? item.at : undefined}
                 onAnswer={(request_id, answer) => send({ type: "answer", id, request_id, answer })}
-                // Reset to here: own conversations (not channel threads), between turns, only with something below to delete.
+                // Reset to here: own zeroclaw conversations (not channel threads, not claude), between turns, only with something below to delete.
                 reset={
-                  !channel && !running && "at" in item && item.at !== undefined && i < items.length - 1
+                  !channel && !claude && !running && "at" in item && item.at !== undefined && i < items.length - 1
                     ? { below: historyLen - item.at - 1, run: () => send({ type: "reset", id, keep: item.at! + 1, seen: historyLen }) }
                     : undefined
                 }
@@ -383,7 +389,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             {parked && <ParkedCard parked={parked} onCancel={stop} />}
             {running && !parked && !asking && items.at(-1)?.kind !== "agent" && <Thinking />}
             {conv?.error && !running && <Banner label="Turn failed" text={conv.error} />}
-            {conv?.outbox && (
+            {conv?.outbox && !claude && (
               <OutboxList
                 outbox={conv.outbox}
                 running={running}
@@ -400,7 +406,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 }}
               />
             )}
-            {!!conv?.scheduled.length && (
+            {!!conv?.scheduled.length && !claude && (
               <ScheduledList
                 list={conv.scheduled}
                 usage={usage}
@@ -587,19 +593,21 @@ type RowProps = { item: Item; reset?: Reset; onAnswer: (requestId: string, answe
  * Composer hint once the provider's prompt cache for this conversation has likely expired (last reply + cache_ttl of the
  * provider the next send uses): the next send re-sends the whole prefix uncached. Re-renders itself the moment it expires.
  */
-function useCacheWarning(items: Item[], snap: Snapshot | null, channel: string | null): { text: string; title: string } | null {
+function useCacheWarning(items: Item[], snap: Snapshot | null, channel: string | null, claude: boolean): { text: string; title: string } | null {
   const models = useModels();
   const [, tick] = useState(0);
   // channel threads run on the channel's model; the per-conversation pick only applies to our own conversations
   const picked = channel ? null : (snap?.model ?? null);
   // null until the server pushed models (or the page-load cache had them): no hint yet
   const ttl = useMemo(() => {
+    // Claude Code sets its own cache lifetime (1h writes seen in result usage.cache_creation), not ZeroClaw's provider config
+    if (claude) return { secs: 3600, note: "Claude Code: 1h cache writes" };
     if (!models) return null;
     if (models.error && !models.options.length) return { secs: DEFAULT_TTL_SECS, note: `config unreadable (${models.error}): Anthropic default 5m` };
     const ref = picked ?? models.defaultRef;
     const secs = ref ? ttlSecs(models.ttls[ref]) : null;
     return secs !== null ? { secs, note: `cache_ttl of ${ref}` } : { secs: DEFAULT_TTL_SECS, note: `${ref ?? "default provider"} sets no cache_ttl: Anthropic default 5m` };
-  }, [models, picked]);
+  }, [models, picked, claude]);
   const state = ttl && snap ? cacheState(items, snap.turns, ttl.secs) : null;
   const left = state ? state.expires - Date.now() : 0;
   useEffect(() => {

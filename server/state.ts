@@ -1,13 +1,13 @@
 // someclaw's own state (the gateway has no archive/tool history). JSON files in SOMECLAW_STATE_DIR, written atomically.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { IssueRef } from "../shared/todos";
-import type { Draft, ForkRef, LegacyOutbox, LegacyScheduled, Resume, TitleRun, ToolLog, TurnModel } from "../shared/protocol";
+import type { Draft, Engine, ForkRef, LegacyOutbox, LegacyScheduled, Resume, TitleRun, ToolLog, TurnModel } from "../shared/protocol";
 
-const DIR = process.env.SOMECLAW_STATE_DIR ?? `${process.env.HOME}/.local/state/someclaw`;
+export const DIR = process.env.SOMECLAW_STATE_DIR ?? `${process.env.HOME}/.local/state/someclaw`;
 mkdirSync(`${DIR}/tools`, { recursive: true, mode: 0o700 });
 mkdirSync(`${DIR}/turns`, { recursive: true, mode: 0o700 });
 
-function read<T>(file: string, fallback: T): T {
+export function read<T>(file: string, fallback: T): T {
   try {
     return JSON.parse(readFileSync(file, "utf8"));
   } catch (e) {
@@ -16,7 +16,7 @@ function read<T>(file: string, fallback: T): T {
   }
 }
 
-function write(file: string, data: string) {
+export function write(file: string, data: string) {
   try {
     writeFileSync(`${file}.tmp`, data, { mode: 0o600 });
     renameSync(`${file}.tmp`, file);
@@ -55,10 +55,27 @@ export type State = {
   inflight: Record<string, Inflight>;
   /** Id of the new-conversation slot: one shared draft across devices, replaced once it gets its first message. */
   fresh: string;
+  /** Conversations on the claude engine (server/claude.ts); absent = zeroclaw. */
+  engines: Record<string, Engine>;
+  /** Engine new conversations (the fresh slot) start on: the last one picked. */
+  defaultEngine: Engine;
+  /** Claude-engine threads (not gateway sessions): list metadata. History in claude/<id>.json (server/claudestore.ts). */
+  claude: Record<string, ClaudeMeta>;
+};
+
+export type ClaudeMeta = {
+  name?: string;
+  created_at: string;
+  last_activity: string;
+  message_count: number;
+  /** A Claude Code transcript exists (first query ran): later queries `resume` it instead of creating it. */
+  started?: boolean;
+  /** Restart resumes of the current turn (max 2); reset when a turn starts normally. */
+  resumes?: number;
 };
 
 const FILE = `${DIR}/state.json`;
-export const state: State = { archived: {}, seen: {}, titled: {}, channelTitles: {}, titleRuns: {}, previews: {}, issues: {}, created: {}, resume: {}, outbox: {}, scheduled: {}, models: {}, inflight: {}, drafts: {}, fresh: crypto.randomUUID(), token: null, ...read(FILE, {}) };
+export const state: State = { archived: {}, seen: {}, titled: {}, channelTitles: {}, titleRuns: {}, previews: {}, issues: {}, created: {}, resume: {}, outbox: {}, scheduled: {}, models: {}, inflight: {}, drafts: {}, fresh: crypto.randomUUID(), token: null, engines: {}, defaultEngine: "claude", claude: {}, ...read(FILE, {}) };
 // Dropped features' keys in old state files.
 for (const k of ["queues", "paused", "unpinned", "unprocessed", "cron"]) delete (state as Record<string, unknown>)[k];
 
@@ -110,6 +127,9 @@ export type Inflight = {
   startedAt: number;
   /** ISO time the user sent the message. */
   time: string;
+  /** Claude engine: history length before this turn's prompt was appended (the running turn's messages are hidden
+   * from snapshots until it ends, like the gateway storing them at turn end). */
+  base?: number;
 };
 
 // Older versions kept running turns (with every step) in inflight/: moved into state.inflight once.

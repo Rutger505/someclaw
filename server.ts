@@ -2,7 +2,8 @@
 // persistent connection, it pushes everything) and relays the one gateway call a browser makes before it has a token
 // (POST /api/pair; the gateway has no CORS). Everything else of the gateway is the broker's.
 import { readdirSync, watch } from "node:fs";
-import { archive, archivedThreads, authorize, post, rejected, setVersion, websocket, type Client } from "./server/broker";
+import { archive, archivedThreads, authorize, claudeCli, post, rejected, setVersion, websocket, type Client } from "./server/broker";
+import { closeAll } from "./server/claude";
 import { GATEWAY } from "./server/gateway";
 import { reload } from "./server/config";
 import { download, upload } from "./server/uploads";
@@ -36,7 +37,7 @@ watch(import.meta.dir, (_, file) => {
   }, 150);
 });
 // Restart (deploy): exit right away, but keep the state save that's still in its debounce.
-for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => { flush(); process.exit(0); });
+for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => { flush(); closeAll(sig); process.exit(0); });
 
 const bearer = (req: Request) => req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
 
@@ -120,7 +121,7 @@ Bun.serve<Client, never>({
     if (cli.isCliPath(url.pathname)) {
       if (req.method !== "GET") return new Response("method not allowed\n", { status: 405 });
       if ((await authorize(bearer(req))) !== "valid") return new Response("unauthorized: pair again", { status: 401 });
-      return cli.relay(url, bearer(req));
+      return cli.relay(url, bearer(req), undefined, claudeCli);
     }
 
     if (url.pathname === "/someclaw/upload" && req.method === "POST") return upload(req);

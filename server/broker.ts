@@ -2,7 +2,13 @@
 // reloads and closed browsers. Browsers talk to it over /someclaw/ws (shared/protocol.ts).
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { AGENT, api, chatSocket, checkToken, GATEWAY, GatewayError, gatewayDown, truncateSession, type GatewaySession } from "./gateway";
-import { appendTools, appendTurn, readTools, readTurns, save, state, truncateTools, truncateTurns } from "./state";
+import { appendTools, appendTurn, DIR, read, readTools, readTurns, save, state, truncateTools, truncateTurns, write, type Inflight } from "./state";
+import { ClaudeStore } from "./claudestore";
+import { buildOptions, ClaudeSession, ensurePlugin, systemAppend, userContent } from "./claude";
+import { Translator, type SdkMsg } from "./claudeframes";
+import { Pending, type Queued } from "./claudequeue";
+import { askFrame, questionsOf, withAnswers } from "./claudeask";
+import type { CanUseTool, PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { generateTitle, TITLE_PREFIX } from "./title";
 import { onUsage, pollUsage, startUsagePoller, usage } from "./usage";
 import { anthropic, holdFor, parseLimits, parseParked, type Hold } from "../shared/limits";
@@ -30,6 +36,7 @@ import {
   type ClientMsg,
   type ConvStatus,
   type Conversation,
+  type Engine,
   type GatewayEvent,
   type HistoryMessage,
   type Limits,
@@ -122,6 +129,8 @@ type Conv = {
   /** Steer events put back after the channel replay unless it has them: cut by its truncation, or carried (queued
    * as the next turn) from the previous turn. */
   restore?: GatewayEvent[];
+  /** Claude engine (server/claude.ts): its live query and per-turn translation state. */
+  cl?: ClaudeConv;
 };
 
 
@@ -135,6 +144,8 @@ const POLL_MS = 5_000;
 const DOWN_RETRY_MS = 200;
 
 const convs = new Map<string, Conv>();
+/** History + list metadata of claude-engine threads (not gateway sessions). */
+const claudeStore = new ClaudeStore(`${DIR}/claude`, state.claude, { read, write }, save);
 const clients = new Set<ServerWebSocket<Client>>();
 let sessions: GatewaySession[] = [];
 let runningElsewhere = new Set<string>(); // running turns not followed here: channel turns (WhatsApp), until adopted
@@ -164,8 +175,12 @@ function toConversation(id: string, s: GatewaySession | undefined): Conversation
   const c = convs.get(id);
   const status: ConvStatus = c?.status === "running" || runningElsewhere.has(id) ? "running" : (c?.status ?? "idle");
   const now = new Date().toISOString();
+  // claude-engine threads aren't gateway sessions: their list fields come from someclaw's own store
+  const meta = claudeStore.get(id);
+  if (!s && meta) s = { session_id: id, agent_alias: AGENT, channel_id: null, name: meta.name ?? null, created_at: meta.created_at, last_activity: meta.last_activity, message_count: meta.message_count };
   return {
     id,
+    engine: engineOf(id),
     name: s?.name ?? null,
     channel: s?.channel_id ?? null,
     created_at: s?.created_at ?? now,
@@ -195,7 +210,13 @@ function conversations(): Conversation[] {
     ...Object.keys(state.outbox),
     ...Object.keys(state.scheduled),
   ]);
-  for (const id of ids) if (!session(id)) list.push(toConversation(id, undefined));
+  for (const id of claudeStore.ids()) ids.add(id);
+  for (const id of ids) {
+    if (session(id)) continue;
+    const c = toConversation(id, undefined);
+    // claude threads: listed once they have messages (or something runs), like gateway sessions
+    if (!claudeStore.has(id) || c.message_count || c.status !== "idle") list.push(c);
+  }
   // Newest first by creation: stable order, so Ctrl+1-9 don't shift while conversations are active.
   return list.sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
@@ -204,6 +225,8 @@ let listTimer: Timer | undefined;
 function broadcastList() {
   clearTimeout(listTimer);
   listTimer = setTimeout(() => {
+    // claude threads: activity while open in a browser counts as seen (gateway sessions: refresh())
+    for (const id of claudeStore.ids()) if (viewed(id)) markSeen(id);
     const list = conversations();
     noteQuestions(list);
     const m: ServerMsg = { type: "conversations", list, listError };
@@ -240,7 +263,7 @@ function questionClosed(id: string, requestId: string): string {
 }
 
 function markSeen(id: string) {
-  const s = session(id);
+  const s = session(id) ?? (claudeStore.has(id) ? { last_activity: claudeStore.get(id)!.last_activity } : undefined);
   if (s && state.seen[id] !== s.last_activity) {
     state.seen[id] = s.last_activity;
     save();
@@ -388,6 +411,7 @@ const parseTime = (s: string) => Date.parse(s.replace(/(\.\d{3})\d+/, "$1"));
 // ---------- history ----------
 
 async function history(id: string): Promise<HistoryMessage[]> {
+  if (engineOf(id) === "claude") return claudeStore.history(id);
   if (!state.token) throw new Error("no gateway token");
   const res = await api<{ messages: HistoryMessage[] }>(state.token, `/api/sessions/${encodeURIComponent(id)}/messages`);
   return res.messages.map((m) => {
@@ -412,7 +436,11 @@ async function snapshot(id: string): Promise<ServerMsg> {
   } catch (e) {
     historyError = msg(e);
   }
-  return { type: "snapshot", id, history: h, tools: readTools(id), turns: readTurns(id), turn: convs.get(id)?.turn ?? [], historyError, model: state.models[id] ?? null };
+  // claude: the running turn's prompt (+ folded steers) are stored already, the gateway stores them at turn end: hidden
+  // until it ends, the turn's events show them
+  const c = convs.get(id);
+  if (c?.cl && c.status === "running" && c.cl.base !== undefined) h = h.slice(0, c.cl.base);
+  return { type: "snapshot", id, history: h, tools: readTools(id), turns: readTurns(id), turn: c?.turn ?? [], historyError, model: state.models[id] ?? null, engine: engineOf(id) };
 }
 
 async function pushSnapshot(id: string) {
@@ -590,7 +618,7 @@ function onFrame(c: Conv, m: GatewayEvent) {
 function shellRan(c: Conv, m: GatewayEvent) {
   const sub = m.type === "subagent_event" ? (m.event as GatewayEvent) : null;
   const r = sub ?? m;
-  if (r.type !== "tool_result" || r.name !== "shell") return;
+  if (r.type !== "tool_result" || (r.name !== "shell" && r.name !== "Bash")) return;
   const isCall = (e: GatewayEvent) => e.type === "tool_call" && e.id === r.id;
   const call = sub
     ? (c.tools.find((e) => e.type === "subagent_event" && e.parent_call_id === m.parent_call_id && isCall(e.event as GatewayEvent))?.event as GatewayEvent | undefined)
@@ -633,6 +661,7 @@ function openQuestion(c: Conv): string | null {
 }
 
 async function answer(c: Conv, requestId: string, text: string) {
+  if (c.cl) return claudeAnswer(c, requestId, text);
   const up = await upstream(c);
   up.send(JSON.stringify({ type: "ask_user_response", request_id: requestId, answer: text }));
   record(c, { type: "ask_user_answered", request_id: requestId, answer: text });
@@ -663,8 +692,10 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   c.tools = [];
   const done = c.done;
   c.done = undefined;
-  let h: HistoryMessage[] | null = null;
-  for (let i = 0; i < 3 && !h; i++) {
+  // claude: someclaw's own store, reply already appended; no await before the status flips (a queued turn starts right after)
+  const claude = !!c.cl;
+  let h: HistoryMessage[] | null = claude ? claudeStore.history(c.id) : null;
+  for (let i = 0; !claude && i < 3 && !h; i++) {
     try {
       h = await history(c.id);
       // the reply may land in the store a moment after `done`
@@ -718,7 +749,9 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   if (h && (!failed || !channelOf(c.id))) autoTitle(c, h);
   if (queued) return;
   // ZeroClaw sends the outbox's next item itself (outbox_sent), or pauses it after a failed/stopped turn
-  closeWhenIdle(c);
+  if (c.cl) {
+    if (c.status !== "running") c.cl.session.idle();
+  } else closeWhenIdle(c);
 }
 
 /** Running-turn state for a new turn: prompt shown (the gateway stores it only at turn end) and kept in state.inflight.
@@ -739,9 +772,11 @@ function begin(c: Conv, text: string | null, extra: { next_turn?: true; time?: s
   c.queuedCount = 0;
   c.restore = [];
   c.resumeMark = c.expectUntil = undefined;
+  if (c.cl) c.cl.base = claudeStore.history(c.id).length;
   if (text !== null) {
     const time = extra.time ?? new Date(c.startedAt).toISOString(); // time: prompt of an adopted turn
-    state.inflight[c.id] = { text, startedAt: c.startedAt, time };
+    state.inflight[c.id] = { text, startedAt: c.startedAt, time, ...(c.cl && { base: c.cl.base }) };
+    if (c.cl) claudeStore.append(c.id, "user", text, time);
     noteFirst(c.id, text);
     save();
     record(c, { type: "user", content: text, time, ...extra });
@@ -751,6 +786,7 @@ function begin(c: Conv, text: string | null, extra: { next_turn?: true; time?: s
 
 /** Idle gateway conversation: `text` as a new turn (channel conversations: channelSend). */
 async function startTurn(c: Conv, text: string) {
+  if (engineOf(c.id) === "claude") return startClaude(c, text);
   begin(c, text);
   try {
     const up = await upstream(c);
@@ -761,6 +797,305 @@ async function startTurn(c: Conv, text: string) {
     record(c, { type: "error", message: msg(e) });
     finish(c, "error", msg(e));
   }
+}
+
+// ---------- claude engine (server/claude.ts) ----------
+// Conversations on Claude Code (Claude Agent SDK) instead of the gateway: one live query per conversation, its messages
+// translated into the same frames (server/claudeframes.ts), so record/onFrame/finish, tool logs, turn models and the UI
+// work as for ZeroClaw. History lives in someclaw's store (server/claudestore.ts): prompt at turn start, folded
+// steers when taken in, reply at the end. No outbox, holds, reset or model profiles here.
+
+type ClaudeConv = {
+  session: ClaudeSession;
+  tr: Translator;
+  pending: Pending;
+  /** Open AskUserQuestion questions: request_id -> resolve(answer; null = no answer). */
+  asks: Map<string, (answer: string | null) => void>;
+  /** History length before the running turn's prompt (snapshots hide what's after until the turn ends). */
+  base?: number;
+  /** Stop sent: the turn ends with the interrupt's result (or the hard-stop fallback). */
+  stopTimer?: Timer;
+  /** Queued turn begun here at a result: fails when the CLI shows no activity for it in time. */
+  startTimer?: Timer;
+};
+
+/** Queued turn begun at a result but nothing from the CLI this long: it never started (folded into the last one?). */
+const CLAUDE_QUEUED_START_MS = 60_000;
+/** No result this long after a stop: the claude process is killed and the turn ended here. */
+const STOP_GRACE_MS = 15_000;
+/** Restart recovery (state.inflight): resumed when the turn started this recently, at most this often per turn. */
+const RESUME_WINDOW_MS = 15 * 60_000;
+const MAX_RESUMES = 2;
+const RESUME_PROMPT = "[someclaw restarted mid-turn and killed your process; continue where you left off. Tool calls in progress may or may not have completed: check their effect]";
+
+/** Engine of a conversation: claude when picked for it (or the new-conversation slot defaults to it); channels never. */
+function engineOf(id: string): Engine {
+  if (state.engines[id] === "claude" || claudeStore.has(id)) return "claude";
+  if (id === state.fresh && state.defaultEngine === "claude") return "claude";
+  return "zeroclaw";
+}
+
+/** `engine` message: only for a conversation without messages and nothing running; also the default for new ones. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function setEngine(id: string, engine: Engine, who: string, fail: Fail) {
+  if (engine !== "zeroclaw" && engine !== "claude") return fail(`engine: unknown engine ${JSON.stringify(engine)}`);
+  // the Agent SDK uses the conversation id as its session id, which must be a UUID
+  if (engine === "claude" && !UUID_RE.test(id)) return fail(`engine: claude needs a UUID conversation id, got ${id}`);
+  const c = convs.get(id);
+  const used = !!session(id)?.message_count || !!claudeStore.get(id)?.message_count || (c && c.status !== "idle") || outboxes.has(id);
+  if (used) return fail(`engine: conversation ${id} already has messages, its engine is fixed`);
+  if (channelOf(id)) return fail("engine: channel conversations always run on zeroclaw");
+  if (engine === "claude") state.engines[id] = "claude";
+  else delete state.engines[id];
+  if (claudeStore.has(id) && engine === "zeroclaw") console.warn(`broker: ${id}: claude store entry without messages kept, engine stays claude`);
+  state.defaultEngine = engine;
+  save();
+  console.log(`broker: ${id}: engine ${engine}, default for new conversations now ${engine} (${who.slice(0, 80)})`);
+  broadcastList();
+  void pushSnapshot(id);
+}
+
+/** Live claude state of a conversation, created on first use (the query itself starts on the first push). */
+function claudeConv(c: Conv): ClaudeConv {
+  if (c.cl) return c.cl;
+  const id = c.id;
+  const canUseTool: CanUseTool = async (tool, input, opts) =>
+    tool === "AskUserQuestion" ? claudeAsk(c, input, opts.toolUseID, opts.signal) : { behavior: "allow", updatedInput: input };
+  const cl: ClaudeConv = {
+    tr: new Translator(),
+    pending: new Pending(),
+    asks: new Map(),
+    session: new ClaudeSession(id, {
+      canUseTool,
+      options: (abort, canUseTool) => {
+        const meta = claudeStore.ensure(id);
+        return buildOptions({ id, resume: !!meta.started, append: systemAppend(), plugin: ensurePlugin(DIR), canUseTool, abort });
+      },
+      onMessage: (m) => onClaude(c, m),
+      onEnd: (error) => claudeEnded(c, error),
+    }),
+  };
+  return (c.cl = cl);
+}
+
+/** Idle claude conversation: `text` as a new turn. */
+function startClaude(c: Conv, text: string, extra: { time?: string } = {}) {
+  const cl = claudeConv(c);
+  claudeStore.update(c.id, { resumes: 0 });
+  begin(c, text, extra);
+  try {
+    const uuid = cl.session.push(userContent(text));
+    cl.pending.started([uuid]);
+    console.log(`broker: ${c.id}: claude turn started`);
+  } catch (e) {
+    console.error(`broker: ${c.id}: claude turn failed to start:`, msg(e));
+    record(c, { type: "error", message: msg(e) });
+    return void finish(c, "error", msg(e));
+  }
+  if (!claudeStore.get(c.id)?.name) autoTitle(c, [{ role: "user", content: text, created_at: new Date().toISOString() }]);
+}
+
+/** Composer/handoff message into a claude conversation. Idle: a new turn. Running: answers an open question, else
+ * steer (folded into the running turn) or later (its own turn after it, Ctrl+Enter / handoffs). */
+async function claudeSend(c: Conv, text: string, kind: "steer" | "later", fail: Fail): Promise<string | undefined> {
+  if (c.status !== "running") {
+    startClaude(c, text);
+    return "started a turn";
+  }
+  const q = openQuestion(c);
+  if (q && kind === "steer") {
+    try {
+      await answer(c, q, text);
+      return "answered rocky's question";
+    } catch (e) {
+      return void fail(`answer: ${msg(e)}`);
+    }
+  }
+  const cl = claudeConv(c);
+  if (!cl.session.alive) return void fail(`${kind === "steer" ? "steer" : "queue"}: the running turn's claude process is gone`);
+  const uuid = cl.session.push(userContent(text), kind === "later" ? "later" : undefined);
+  cl.pending.add({ uuid, text, kind });
+  record(c, { type: "user", content: text, steer: true, ...(kind === "later" && { next_turn: true }), uuid, time: new Date().toISOString() });
+  console.log(`broker: ${c.id}: ${kind === "steer" ? "steer into the running claude turn" : "queued after the running claude turn"} (${cl.pending.size} waiting)`);
+  broadcastList();
+  return kind === "steer" ? "steered into the running turn" : "queued after rocky's running turn";
+}
+
+/** A queued message the running turn took in (steer, or a later one drained into it): stored, shown as steered. */
+function foldIn(c: Conv, q: Queued) {
+  claudeStore.append(c.id, "user", q.text);
+  const e = c.turn.find((e) => e.type === "user" && e.uuid === q.uuid);
+  if (e?.next_turn) {
+    delete e.next_turn;
+    void pushSnapshot(c.id);
+  }
+  console.debug(`broker: ${c.id}: ${q.kind} message ${q.uuid} taken into the running turn`);
+}
+
+function onClaude(c: Conv, m: SdkMsg) {
+  const cl = c.cl!;
+  // the CLI is working on a turn (a queued one did start)
+  if (Translator.activity(m) || m.subtype === "init" || m.subtype === "api_retry") clearTimeout(cl.startTimer);
+  if (m.type === "system") {
+    if (m.subtype === "init" && !claudeStore.get(c.id)?.started) {
+      claudeStore.update(c.id, { started: true });
+      console.log(`broker: ${c.id}: claude session created (model ${m.model ?? "?"})`);
+    } else if (m.subtype === "api_retry") {
+      console.warn(`broker: ${c.id}: claude API retry ${m.attempt ?? "?"}/${m.max_retries ?? "?"}: ${m.error_status ?? ""} ${m.error ?? ""}`);
+      if (c.status === "running" && !c.finishing) record(c, { type: "notice", message: `API retry ${m.attempt ?? "?"}/${m.max_retries ?? "?"} (${m.error_status ?? "?"} ${m.error ?? ""})`.trim() });
+    }
+    return;
+  }
+  if (!Translator.activity(m)) return;
+  const parent = typeof m.parent_tool_use_id === "string" && m.parent_tool_use_id;
+  if (c.status !== "running" || c.finishing) {
+    if (m.type === "result") {
+      console.warn(`broker: ${c.id}: claude result with no turn running here (${m.subtype}), dropped`);
+      return cl.tr.reset();
+    }
+    if (m.type === "user") return; // tool results only come inside a turn
+    // a turn the CLI started by itself: a steer that arrived after the last step of the previous one (stored with
+    // it already), a background task finishing
+    console.log(`broker: ${c.id}: claude started a turn on its own`);
+    begin(c, null);
+    record(c, { type: "notice", message: "Claude Code started a turn by itself (late steer or background task)" });
+  }
+  if (m.type === "assistant" && !parent && Array.isArray(m.user_message_uuids)) for (const q of cl.pending.consumed(m.user_message_uuids.map(String))) foldIn(c, q);
+  if (m.type === "result") return claudeResult(c, m);
+  for (const f of cl.tr.translate(m)) onFrame(c, f);
+}
+
+function claudeResult(c: Conv, m: SdkMsg) {
+  const cl = c.cl!;
+  clearTimeout(cl.stopTimer);
+  const streamed = cl.tr.pendingText.trim();
+  const [f] = cl.tr.translate(m);
+  const { folded, next } = cl.pending.settle();
+  for (const q of folded) foldIn(c, q);
+  const u = (m.usage ?? {}) as Record<string, number>;
+  console.log(
+    `broker: ${c.id}: claude turn ${m.subtype}${m.terminal_reason ? ` (${m.terminal_reason})` : ""} in ${m.duration_ms ?? "?"} ms, ${m.num_turns ?? "?"} calls, ` +
+      `in ${u.input_tokens ?? "?"} + cache read ${u.cache_read_input_tokens ?? "?"} / write ${u.cache_creation_input_tokens ?? "?"}, out ${u.output_tokens ?? "?"}; ` +
+      `queued_turn_count ${m.queued_turn_count ?? "-"}, ${next.length} queued here`,
+  );
+  if (f?.type === "done") claudeStore.append(c.id, "assistant", String(f.full_response ?? "").trim() || streamed || "(no reply)");
+  else if (f?.type === "aborted") claudeStore.append(c.id, "assistant", streamed ? `${streamed}\n\n[interrupted by user]` : "[interrupted by user]");
+  else if (f?.type === "error") console.error(`broker: claude-error ${c.id}: ${JSON.stringify(m.errors ?? m.result ?? m.subtype)}`);
+  if (f) onFrame(c, f); // ends the turn (finish's sync part runs now)
+  if (!next.length) return;
+  // the CLI drains everything queued into one next turn: followed as one
+  begin(c, next.map((q) => q.text).join("\n\n"));
+  console.log(`broker: ${c.id}: queued claude turn follows (${next.length} message(s))`);
+  const gen = c.gen;
+  cl.startTimer = setTimeout(() => {
+    if (c.gen !== gen || c.status !== "running" || c.finishing) return;
+    const error = `claude: queued turn didn't start within ${CLAUDE_QUEUED_START_MS / 1000}s`;
+    console.error(`broker: ${c.id}: ${error}`);
+    record(c, { type: "error", message: error });
+    void finish(c, "error", error);
+  }, CLAUDE_QUEUED_START_MS);
+}
+
+/** The query ended (idle close, crash, killed): a running turn ends with it. */
+function claudeEnded(c: Conv, error: string | null) {
+  const cl = c.cl!;
+  clearTimeout(cl.stopTimer);
+  clearTimeout(cl.startTimer);
+  for (const resolve of cl.asks.values()) resolve(null);
+  const lost = cl.pending.clear();
+  const stopped = cl.tr.interrupted;
+  const streamed = cl.tr.pendingText.trim();
+  cl.tr.reset();
+  if (c.status !== "running" || c.finishing) {
+    if (lost.length) console.warn(`broker: ${c.id}: ${lost.length} queued claude message(s) dropped with the query`);
+    return;
+  }
+  if (stopped) {
+    claudeStore.append(c.id, "assistant", streamed ? `${streamed}\n\n[interrupted by user]` : "[interrupted by user]");
+    record(c, { type: "aborted" });
+    return void finish(c, "idle", null, true);
+  }
+  const why = `claude: ${error ?? "query closed mid-turn"}${lost.length ? ` (${lost.length} queued message(s) not sent)` : ""}`;
+  record(c, { type: "error", message: why });
+  void finish(c, "error", why);
+}
+
+/** Stop: clean interrupt (the turn ends with its result), open questions cancelled; no result in time: killed. */
+async function claudeAbort(c: Conv) {
+  const cl = c.cl!;
+  cl.tr.interrupted = true;
+  for (const resolve of cl.asks.values()) resolve(null);
+  clearTimeout(cl.stopTimer);
+  cl.stopTimer = setTimeout(() => {
+    console.warn(`broker: ${c.id}: no result ${STOP_GRACE_MS / 1000}s after the stop, killing the claude process`);
+    cl.session.close("stop not taken", true);
+  }, STOP_GRACE_MS);
+  if (!cl.session.alive) return claudeEnded(c, null);
+  try {
+    await cl.session.interrupt();
+  } catch (e) {
+    console.warn(`broker: ${c.id}: interrupt failed (${msg(e)}), killing the claude process`);
+    cl.session.close("interrupt failed", true);
+  }
+}
+
+/** AskUserQuestion (canUseTool): each question as an ask_user frame, one at a time; denied without an answer. */
+async function claudeAsk(c: Conv, input: Record<string, unknown>, toolUseId: string, signal: AbortSignal): Promise<PermissionResult> {
+  const cl = c.cl!;
+  const qs = questionsOf(input);
+  const answers: string[] = [];
+  for (const [i, q] of qs.entries()) {
+    const f = askFrame(toolUseId, q, i);
+    const answer = await new Promise<string | null>((resolve) => {
+      const timer = setTimeout(() => resolve(null), f.timeout_secs * 1000);
+      const done = (a: string | null) => {
+        clearTimeout(timer);
+        cl.asks.delete(f.request_id);
+        resolve(a);
+      };
+      if (signal.aborted) return done(null);
+      signal.addEventListener("abort", () => done(null), { once: true });
+      cl.asks.set(f.request_id, done);
+      record(c, { type: "ask_user", ...f });
+    });
+    if (answer === null) {
+      console.log(`broker: ${c.id}: AskUserQuestion ${f.request_id} got no answer (timeout, stop or cancelled)`);
+      return { behavior: "deny", message: "The user did not answer (timed out, stopped or cancelled)." };
+    }
+    answers.push(answer);
+  }
+  return { behavior: "allow", updatedInput: withAnswers(input, answers) };
+}
+
+function claudeAnswer(c: Conv, requestId: string, text: string) {
+  const resolve = c.cl!.asks.get(requestId);
+  if (!resolve) throw new Error(`question ${requestId} is not open`);
+  record(c, { type: "ask_user_answered", request_id: requestId, answer: text });
+  resolve(text);
+}
+
+/** Turn that was running when someclaw stopped (its claude process died with it): resumed with a note, or lost. */
+function claudeRecover(id: string, r: Inflight) {
+  const c = conv(id);
+  const cl = claudeConv(c);
+  const meta = claudeStore.ensure(id);
+  const resumes = meta.resumes ?? 0;
+  c.gen = 1;
+  c.status = "running";
+  c.startedAt = r.startedAt;
+  cl.base = r.base ?? claudeStore.history(id).length;
+  c.turn = [{ type: "user", content: r.text, time: r.time }];
+  if (Date.now() - r.startedAt > RESUME_WINDOW_MS || resumes >= MAX_RESUMES || !meta.started) {
+    const error = `turn lost on someclaw restart (${!meta.started ? "no claude session yet" : resumes >= MAX_RESUMES ? `resumed ${resumes} times already` : "started over 15 min ago"})`;
+    console.error(`broker: ${id}: ${error}`);
+    record(c, { type: "error", message: error });
+    return void finish(c, "error", error);
+  }
+  claudeStore.update(id, { resumes: resumes + 1 });
+  record(c, { type: "notice", message: `someclaw restarted mid-turn: resuming the claude session (${resumes + 1}/${MAX_RESUMES})` });
+  console.log(`broker: ${id}: claude turn was running when someclaw stopped, resuming (${resumes + 1}/${MAX_RESUMES})`);
+  cl.pending.started([cl.session.push(RESUME_PROMPT)]);
 }
 
 // ---------- channel conversations (zeroclaw-patches 0016) ----------
@@ -1221,6 +1556,10 @@ function replayed(c: Conv) {
 /** Turns that were running when someclaw stopped: reattached (or their reply read) once the gateway answers. */
 function recoverInflight() {
   for (const [id, r] of Object.entries(state.inflight)) {
+    if (engineOf(id) === "claude") {
+      claudeRecover(id, r);
+      continue;
+    }
     const c = conv(id);
     c.gen = 1;
     c.status = "running";
@@ -1662,6 +2001,8 @@ function channelNeedsTitle(s: GatewaySession) {
 async function autoTitle(c: Conv, h: HistoryMessage[]) {
   const s = session(c.id);
   const channel = !!s?.channel_id;
+  const claude = engineOf(c.id) === "claude";
+  if (claude && claudeStore.get(c.id)?.name) return;
   if (state.titled[c.id] || (s?.name && !channel) || (channel && !channelNeedsTitle(s!)) || titling.has(c.id) || !state.token) return;
   titling.add(c.id);
   try {
@@ -1673,7 +2014,9 @@ async function autoTitle(c: Conv, h: HistoryMessage[]) {
       return;
     }
     const { name } = run;
-    await api(state.token, `/api/sessions/${encodeURIComponent(c.id)}`, { method: "PUT", body: JSON.stringify({ name }) });
+    // claude threads aren't gateway sessions: the name lives in someclaw's store
+    if (claude) claudeStore.update(c.id, { name });
+    else await api(state.token, `/api/sessions/${encodeURIComponent(c.id)}`, { method: "PUT", body: JSON.stringify({ name }) });
     state.titleRuns[c.id] = [...(state.titleRuns[c.id] ?? []), run].slice(-TITLE_RUNS_KEPT);
     if (channel) state.channelTitles[c.id] = { at: s!.last_activity, name };
     else state.titled[c.id] = true;
@@ -1701,6 +2044,8 @@ async function notListed() {
 /** The new-conversation slot got a message: it's a conversation now, every browser moves to a fresh slot. */
 function rotateFresh() {
   const old = state.fresh;
+  // the slot's engine (the default) sticks to the conversation it becomes
+  if (state.defaultEngine === "claude") state.engines[old] = "claude";
   state.fresh = crypto.randomUUID();
   save();
   console.log(`broker: new-conversation slot ${old} started, next is ${state.fresh}`);
@@ -1716,6 +2061,7 @@ async function sendText(id: string, raw: string, fail: Fail, join = false): Prom
   const text = raw.trim();
   if (!text) return;
   if (id === state.fresh) rotateFresh();
+  if (engineOf(id) === "claude") return claudeSend(conv(id), text, join ? "steer" : "later", fail);
   const ro = await notListed();
   if (ro) return void fail(ro);
   const c = conv(id);
@@ -1796,6 +2142,7 @@ async function enqueue(id: string, raw: string, fail: Fail): Promise<string | un
   const text = raw.trim();
   if (!text) return;
   if (id === state.fresh) rotateFresh();
+  if (engineOf(id) === "claude") return claudeSend(conv(id), text, "later", fail);
   const ro = await notListed();
   if (ro) return void fail(ro);
   const c = conv(id);
@@ -1811,14 +2158,17 @@ export async function post(to: string | null, text: string): Promise<{ id: strin
   if (!text.trim()) return { error: "empty message", status: 400 };
   let error: string | null = null;
   const fail = (m: string) => void (error ??= m);
-  if (!listed) await refresh();
-  if (!listed) return { error: `session list not loaded (${listError})`, status: 503 };
+  // claude threads don't need the gateway's list
+  const claude = to === null ? state.defaultEngine === "claude" : claudeStore.has(to) || state.engines[to] === "claude";
+  if (!listed && !claude) await refresh();
+  if (!listed && !claude) return { error: `session list not loaded (${listError})`, status: 503 };
   let id: string;
   let action: string | undefined;
   if (to === null) {
     id = crypto.randomUUID();
+    if (state.defaultEngine === "claude") state.engines[id] = "claude"; // a new conversation, like the fresh slot
     action = await enqueue(id, text, fail);
-  } else if (session(to) || convs.has(to)) {
+  } else if (session(to) || convs.has(to) || claudeStore.has(to)) {
     id = to;
     action = await enqueue(id, text, fail);
   } else return { error: `no conversation ${to}`, status: 404 };
@@ -1839,18 +2189,39 @@ function setArchived(id: string, archived: boolean, who: string) {
 /** POST /someclaw/archive (dev-env bin/someclaw-thread archive/unarchive): the browser's `archive` message over HTTP.
  * Answers with the broker's state after the change. */
 export async function archive(id: string, archived: boolean, who: string): Promise<{ id: string; archived: boolean } | { error: string; status: number }> {
-  if (!listed) await refresh();
-  if (!listed) return { error: `session list not loaded (${listError})`, status: 503 };
-  if (!session(id) && !convs.has(id)) return { error: `no conversation ${id}`, status: 404 };
+  if (!listed && !claudeStore.has(id)) await refresh();
+  if (!listed && !claudeStore.has(id)) return { error: `session list not loaded (${listError})`, status: 503 };
+  if (!session(id) && !convs.has(id) && !claudeStore.has(id)) return { error: `no conversation ${id}`, status: 404 };
   setArchived(id, archived, who);
   return { id, archived: id in state.archived };
 }
+
+/** CLI session routes (server/cli.ts): claude threads in the gateway's shapes, merged into its answers. */
+export const claudeCli = {
+  sessions: () =>
+    claudeStore.ids().map((id) => {
+      const m = claudeStore.get(id)!;
+      return { session_id: id, session_key: `claude_${id}`, agent_alias: AGENT, channel_id: null, name: m.name ?? null, created_at: m.created_at, last_activity: m.last_activity, message_count: m.message_count, engine: "claude" as const };
+    }),
+  running: () =>
+    claudeStore.ids().flatMap((id) => {
+      const c = convs.get(id);
+      const m = claudeStore.get(id)!;
+      if (c?.status !== "running") return [];
+      const r = state.inflight[id];
+      return [{ session_id: id, created_at: m.created_at, last_activity: m.last_activity, message_count: m.message_count, ...(r && { prompt: r.text, prompt_at: r.time }), engine: "claude" as const }];
+    }),
+  messages: (id: string) => (claudeStore.has(id) ? { session_id: id, messages: claudeStore.history(id), session_persistence: true } : null),
+};
 
 /** GET /someclaw/archive: archived conversation ids -> archived at (someclaw-thread list hides them). */
 export const archivedThreads = () => ({ archived: { ...state.archived } });
 
 /** fail: refuse `m` (message with a nonce: rejected, the browser gives its text back; else a plain error). */
 async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message: string) => void = (message) => send(ws, { type: "error", message })) {
+  // claude threads: no ZeroClaw outbox, rate-limit holds, reset or model profiles (yet)
+  if ((m.type === "schedule" || m.type === "flush" || m.type === "unqueue" || m.type === "reset" || m.type === "model") && engineOf(m.id) === "claude")
+    return fail(`${m.type}: not supported on the claude engine yet`);
   if (m.type === "schedule" && m.id === state.fresh && m.text.trim()) rotateFresh();
   switch (m.type) {
     case "ping":
@@ -1949,19 +2320,27 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
 
     case "search": {
       const t = performance.now();
+      // claude threads: someclaw's own store, found even when the gateway's search fails
+      const own = claudeStore.search(m.q, new Set(claudeStore.ids()));
       try {
         if (!sessions.length) await refresh(); // right after a restart the list isn't loaded yet
         if (!state.token) throw new Error("no gateway token");
         const ids = new Set(sessions.map((s) => s.session_id));
-        const results = await search(state.token, m.q, ids);
+        const results = [...(await search(state.token, m.q, ids)), ...own];
         if (performance.now() - t > 200) console.warn(`broker: search ${JSON.stringify(m.q)} took ${Math.round(performance.now() - t)} ms`);
         return send(ws, { type: "search", seq: m.seq, q: m.q, results, error: null });
       } catch (e) {
-        return send(ws, { type: "search", seq: m.seq, q: m.q, results: [], error: msg(e) });
+        return send(ws, { type: "search", seq: m.seq, q: m.q, results: own, error: msg(e) });
       }
     }
 
     case "abort": {
+      if (engineOf(m.id) === "claude") {
+        const c = convs.get(m.id);
+        if (!c?.cl || c.status !== "running" || c.finishing) return fail("abort: no running turn");
+        console.log(`broker: ${m.id}: stop (${ws.data.ua.slice(0, 80)})`);
+        return claudeAbort(c);
+      }
       // ZeroClaw pauses the outbox after a stopped turn: its items stay (resume or take them back)
       const c = convs.get(m.id);
       const parked = c?.status === "running" ? c.parked : undefined;
@@ -2037,7 +2416,17 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
       return pushSnapshot(m.id);
     }
 
+    case "engine":
+      return setEngine(m.id, m.engine, ws.data.ua, fail);
+
     case "rename":
+      if (engineOf(m.id) === "claude") {
+        claudeStore.update(m.id, { name: m.name.trim() });
+        state.titled[m.id] = true;
+        save();
+        console.log(`broker: ${m.id}: renamed (${ws.data.ua.slice(0, 80)})`);
+        return broadcastList();
+      }
       try {
         await api(ws.data.token, `/api/sessions/${encodeURIComponent(m.id)}`, { method: "PUT", body: JSON.stringify({ name: m.name.trim() }) });
         state.titled[m.id] = true;
@@ -2115,7 +2504,7 @@ export const websocket: WebSocketHandler<Client> = {
     clients.add(ws);
     console.debug(`broker: browser connected (${clients.size} now)`);
     send(ws, { type: "hello", version });
-    send(ws, { type: "drafts", drafts: state.drafts, fresh: state.fresh });
+    send(ws, { type: "drafts", drafts: state.drafts, fresh: state.fresh, defaultEngine: state.defaultEngine });
     refresh();
     const u = usage();
     if (u.at || u.error) send(ws, { type: "usage", usage: u, limits });

@@ -24,6 +24,10 @@ export const WS_UNAUTHORIZED = 4001;
  * its own turn starts. */
 export type GatewayEvent = { type: string; [k: string]: unknown };
 
+/** Agent engine a conversation runs on: ZeroClaw's gateway, or Claude Code (Claude Agent SDK) inside someclaw
+ * (server/claude.ts). Fixed once the conversation has messages; channel conversations are always zeroclaw. */
+export type Engine = "zeroclaw" | "claude";
+
 /** A turn ZeroClaw parked on a 429 stays "running" (with `parked`): ZeroClaw resumes it itself. */
 export type ConvStatus = "idle" | "running" | "error";
 
@@ -136,6 +140,8 @@ export type Conversation = {
   /** rocky's ask_user question of the running turn still waiting for an answer (server/questions.ts): sidebar badge,
    * tab marker, browser notification. Absent in cached lists of older versions. */
   question?: PendingQuestion | null;
+  /** Engine it runs on. Absent in cached lists of older versions (= zeroclaw). */
+  engine?: Engine;
 };
 
 /** Open ask_user question (gateway `ask_user` frame, zeroclaw-patches 0003). deadline = first seen + timeout_secs;
@@ -225,6 +231,9 @@ export type ClientMsg =
   | { type: "rename"; id: string; name: string }
   /** Model for this conversation's next turns; null = rocky's default. */
   | { type: "model"; id: string; ref: string | null }
+  /** Engine for a conversation without messages (the new-conversation slot): also the default for new ones. Refused
+   * (error) once it has messages or a turn runs, and for channel conversations. */
+  | { type: "engine"; id: string; engine: Engine }
   /** Composer content of conversation `id` changed (empty = gone). Acked: the browser keeps it dirty until then. */
   | ({ type: "draft"; id: string; draft: Draft } & Delivered)
   /** Reset to here: keep history[0..keep), delete everything after. `seen`: history length the browser showed. */
@@ -253,12 +262,16 @@ export type ServerMsg =
   /** Sent on subscribe and after each turn: persisted history, tool logs and the events of the running turn so far. */
   | { type: "snapshot"; id: string; history: HistoryMessage[]; tools: ToolLog[]; turns: TurnModel[]; turn: GatewayEvent[]; historyError: string | null;
       /** Chosen model provider ref; null = rocky's default (agents.rocky.model_provider). */
-      model: string | null }
+      model: string | null;
+      /** Engine this conversation runs on (the new-conversation slot: the default for new ones). */
+      engine: Engine }
   | { type: "event"; id: string; event: GatewayEvent }
   /** Anthropic plan usage + ZeroClaw's per-provider 429 limits. */
   | { type: "usage"; usage: Usage; limits: Limits }
   /** On connect: all drafts + `fresh`, the id of the new-conversation slot (same on every device, a URL without #id). */
-  | { type: "drafts"; drafts: Record<string, Draft>; fresh: string }
+  | { type: "drafts"; drafts: Record<string, Draft>; fresh: string;
+      /** Engine new conversations start on (absent from older servers: zeroclaw). */
+      defaultEngine?: Engine }
   /** Another browser changed a draft (null = cleared). */
   | { type: "draft"; id: string; draft: Draft | null }
   /** The new-conversation slot got its first message: this is the next one. */
