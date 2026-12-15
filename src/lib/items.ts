@@ -12,8 +12,8 @@ export type Item =
   /** nextTurn: steer ZeroClaw took as the next turn (past the running one's last step), or the prompt of that turn.
    * unprocessed: steer an older broker found the turn never took in (old tool logs only). */
   | { kind: "user"; text: string; steer?: boolean; nextTurn?: boolean; unprocessed?: boolean; fork?: ForkRef; skills?: LoadedSkill[]; handoff?: Handoff; cronJob?: CronJob; issue?: IssueMark; at?: number; sent?: string }
-  /** turn: model, tokens, duration, when known (turns finished in someclaw since this was added). */
-  | { kind: "agent"; text: string; live?: boolean; at?: number; turn?: TurnModel; sent?: string }
+  /** step: text before a tool call, not the turn's reply. turn: model, tokens, duration, when known (turns finished in someclaw since this was added). */
+  | { kind: "agent"; text: string; live?: boolean; step?: boolean; at?: number; turn?: TurnModel; sent?: string }
   | { kind: "tools"; tools: Tool[]; live?: boolean }
   /** Run result of a cron job, posted by an older broker (<cron-run> block). */
   | { kind: "cron"; text: string; cron: CronRun; at: number }
@@ -34,7 +34,7 @@ const RESUME_META = "↻ auto-resumed after rate limit reset";
 
 /** Consecutive tool calls collapse into one "tools" item (shown as its latest call, expandable). */
 function addEvent(items: Item[], e: GatewayEvent, live: boolean) {
-  const last = items.at(-1);
+  let last = items.at(-1);
   switch (e.type) {
     case "user":
       {
@@ -44,27 +44,38 @@ function addEvent(items: Item[], e: GatewayEvent, live: boolean) {
       }
       break;
     case "chunk":
-      if (last?.kind === "agent" && last.live) last.text += String(e.content ?? "");
-      else items.push({ kind: "agent", text: String(e.content ?? ""), live });
+      if (last?.kind === "agent" && last.at === undefined) last.text += String(e.content ?? "");
+      else {
+        if (last?.kind === "tools") last.live = false;
+        items.push({ kind: "agent", text: String(e.content ?? ""), live });
+      }
       break;
     case "message":
     case "done": {
       const full = String(e.full_response ?? e.content ?? "").trim();
-      // Streamed chunks already show it; only fill in when nothing streamed.
+      // Streamed chunks already show it; only fill in when nothing streamed after the last tool call.
       const sent = typeof e.time === "string" ? e.time : undefined;
-      if (full && !items.some((x) => x.kind === "agent")) items.push({ kind: "agent", text: full, sent });
+      if (full && !items.slice(items.findLastIndex((x) => x.kind === "tools") + 1).some((x) => x.kind === "agent")) items.push({ kind: "agent", text: full, sent });
       for (const x of items) {
         if (x.kind === "agent" || x.kind === "tools" || x.kind === "plan") x.live = false;
         // streamed replies have no stored time until history reloads: the turn's end stands in
-        if (x.kind === "agent" && !x.sent && sent) x.sent = sent;
+        if (x.kind === "agent" && !x.step && !x.sent && sent) x.sent = sent;
       }
       break;
     }
     case "tool_call": {
       const tool = { id: String(e.id ?? ""), name: String(e.name ?? "?"), args: e.args ?? {} };
-      if (last?.kind === "tools") last.tools.push(tool);
-      else items.push({ kind: "tools", tools: [tool], live });
-      if (last?.kind === "agent") last.live = false;
+      if (last?.kind === "agent" && last.at === undefined) {
+        if (last.text.trim()) Object.assign(last, { live: false, step: true });
+        else {
+          items.pop();
+          last = items.at(-1);
+        }
+      }
+      if (last?.kind === "tools") {
+        last.tools.push(tool);
+        last.live = live;
+      } else items.push({ kind: "tools", tools: [tool], live });
       break;
     }
     case "ask_user":
@@ -91,8 +102,9 @@ function addEvent(items: Item[], e: GatewayEvent, live: boolean) {
       // Claude Code: one ask per question of the call (request_id "<tool_use_id>#<i>"); still open = not answered
       if (e.name === "AskUserQuestion" && e.id)
         for (const q of items) if (q.kind === "ask" && q.open && q.requestId.startsWith(`${e.id}#`)) Object.assign(q, { open: false, outcome: String(e.output ?? "") });
-      const group = items.findLast((x) => x.kind === "tools");
-      const t = group?.tools.findLast((t) => (e.id ? t.id === e.id : t.name === e.name && t.output === undefined));
+      const t = items
+        .flatMap((x) => (x.kind === "tools" ? x.tools : []))
+        .findLast((t) => (e.id ? t.id === e.id : t.name === e.name && t.output === undefined));
       if (t) t.output = String(e.output ?? "");
       else items.push({ kind: "tools", tools: [{ id: String(e.id ?? ""), name: String(e.name ?? "?"), args: {}, output: String(e.output ?? "") }] });
       break;

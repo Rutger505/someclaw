@@ -22,6 +22,7 @@ import { issueSummary, messageIssue } from "../shared/todos";
 import { keepSubagentEvent } from "../shared/subagent";
 import { doneUsage, errorText, grownIdle, rateLimited, runningPrompt } from "../shared/frames";
 import { attachKind, interruptedCalls, queuedSteers } from "../shared/resume";
+import { addText, loggedSteps } from "../shared/steps";
 import { channelCommand } from "../shared/commands";
 import { applySteer, carriedSteers, inRecentHistory, keptChannels, missingAfterReplay, OPEN_REFUSALS, reconnectDelay, refusalText, SEND_REFUSALS, sessionUnknown, shown } from "../shared/channel";
 import {
@@ -576,10 +577,6 @@ function onFrame(c: Conv, m: GatewayEvent) {
     console.log(`broker: ${c.id}: resumed turn started`);
   }
   if (m.type === "steer_queued") return steerQueued(c);
-  if (m.type === "chunk_reset") {
-    c.turn = c.turn.filter((e) => e.type !== "chunk");
-    return emit(c.id, m);
-  }
   if (m.type === "subagent_event") {
     const kept = keepSubagentEvent(m, c.tools);
     if (!kept) {
@@ -592,6 +589,7 @@ function onFrame(c: Conv, m: GatewayEvent) {
   // done carries no time: stamp it so the client knows when the turn's last model call ended (prompt-cache expiry)
   if (m.type === "done" && typeof m.time !== "string") m = { ...m, time: new Date().toISOString() };
   record(c, m);
+  if (m.type === "chunk") addText(c.tools, m);
   if (STEP_TYPES.has(m.type)) {
     c.tools.push(m);
     shellRan(c, m);
@@ -708,8 +706,10 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   // channel sessions store tool calls in the history themselves (native rows): a log would show them twice
   if (tools.length && !c.channel) {
     // before this turn's reply (aborts store one too: "[interrupted by user]"), else at the end
-    const at = h?.at(-1)?.role === "assistant" ? h.length - 1 : (h?.length ?? 0);
-    appendTools(c.id, { at, events: tools });
+    const last = h?.at(-1);
+    const reply = last?.role === "assistant" ? last.content : null;
+    const at = reply !== null ? h!.length - 1 : (h?.length ?? 0);
+    appendTools(c.id, { at, events: loggedSteps(tools, reply, failed) });
   }
   // channel turns: their done frame has no model or tokens
   if (done && !c.channel && h?.at(-1)?.role === "assistant") {

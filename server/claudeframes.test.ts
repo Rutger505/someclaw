@@ -9,19 +9,17 @@ const usage = { input_tokens: 10, cache_read_input_tokens: 1000, cache_creation_
 const assistant = (id: string, content: unknown[], parent: string | null = null, model = "claude-opus-4-7") => ({ type: "assistant", parent_tool_use_id: parent, message: { id, model, content, usage } });
 const toolResult = (id: string, content: unknown, parent: string | null = null, is_error = false) => ({ type: "user", parent_tool_use_id: parent, message: { content: [{ type: "tool_result", tool_use_id: id, content, is_error }] } });
 
-test("streamed text, tool call drops narration, result becomes done with usage", () => {
+test("streamed text, tool call after narration, result becomes done with usage", () => {
   const t = new Translator();
   const f = (m: object) => t.translate(m as never, now);
   expect(f(start("m1"))).toEqual([]);
   expect(f(delta("Let me look"))).toEqual([{ type: "chunk", content: "Let me look" }]);
   expect(f(assistant("m1", [{ type: "text", text: "Let me look" }]))).toEqual([]); // already streamed
   expect(f(assistant("m1", [{ type: "thinking", thinking: "hmm" }, { type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }]))).toEqual([
-    { type: "chunk_reset" },
     { type: "tool_call", id: "t1", name: "Bash", args: { command: "ls" } },
   ]);
   expect(f(toolResult("t1", [{ type: "text", text: "a" }, { type: "image", source: {} }, { type: "text", text: "b" }]))).toEqual([{ type: "tool_result", id: "t1", name: "Bash", output: "a\n[image]\nb" }]);
   expect(f(start("m2"))).toEqual([]);
-  // second call without narration: no chunk_reset
   expect(f(assistant("m2", [{ type: "tool_use", id: "t2", name: "Read", input: {} }]))).toEqual([{ type: "tool_call", id: "t2", name: "Read", args: {} }]);
   expect(f(start("m3"))).toEqual([]);
   f(delta("Done"));

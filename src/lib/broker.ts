@@ -238,7 +238,6 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
           setSnap((s) => {
             if (!s || s.id !== m.id) return s;
             const ev = m.event;
-            if (ev.type === "chunk_reset") return { ...s, turn: s.turn.filter((x) => x.type !== "chunk") };
             const last = s.turn.at(-1);
             if (ev.type === "chunk" && last?.type === "chunk")
               return { ...s, turn: [...s.turn.slice(0, -1), { ...last, content: String(last.content ?? "") + String(ev.content ?? "") }] };

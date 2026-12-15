@@ -15,7 +15,7 @@ import type { IssueRef, Todos } from "./todos";
 /** Close code: pairing token rejected, pair again. Never reconnect with the same token. */
 export const WS_UNAUTHORIZED = 4001;
 
-/** Raw gateway /ws/chat event (chunk, chunk_reset, message, done, aborted, tool_call, tool_result, error, session_start,
+/** Raw gateway /ws/chat event (chunk, message, done, aborted, tool_call, tool_result, error, session_start,
  * ask_user (the broker stamps `asked_at`/`deadline`/`timeout` on it, server/questions.ts), ...), plus `user` for a
  * message the broker sent (`steer`; `next_turn`: ZeroClaw runs it as its own turn), `ask_user_answered` for an answer
  * it passed on and `notice` for its own remarks (restarts, reattach). Channel turns:
@@ -184,7 +184,7 @@ export type CronRun = { job: string; name: string | null; run: number; status: s
 /** Cron job whose run ZeroClaw appended to this conversation. */
 export type CronJob = { job: string; name: string | null };
 
-/** Tool events of a finished turn, shown before history[at] (its assistant reply). Gateway /ws/chat history has no tools. */
+/** Tool events of a finished turn + the text between them (chunk), shown before history[at] (its assistant reply). Gateway /ws/chat history has no tools. */
 export type ToolLog = { at: number; events: GatewayEvent[] };
 
 /** One titler turn: when, the title it produced, its model + tokens (from the done frame). */
