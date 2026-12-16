@@ -194,6 +194,9 @@ export type TitleRun = Omit<TurnModel, "at"> & { at: string; name: string };
  * 0018); last: input tokens of its last model call (the prefix a next turn re-sends); ms: send to done. Absent in turns saved before. */
 export type TurnModel = { at: number; provider: string; model: string; input?: number; cached?: number; written?: number; last?: number; first?: number; output?: number; ms?: number; subInput?: number; subOutput?: number };
 
+/** TurnModel.provider of claude-engine turns. */
+export const CLAUDE_PROVIDER = "claude-code";
+
 /** A configured provider profile (providers.models.<family>.<alias>). ref = "<family>.<alias>". */
 export type ModelOption = { ref: string; family: string; alias: string; model: string };
 

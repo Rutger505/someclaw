@@ -2,7 +2,7 @@ import { Archive, ArchiveRestore, ArrowUp, CalendarClock, Check, CircleAlert, Ci
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { previewText, splitAttachments, withAttachments, type Attachment } from "../../shared/attachments";
 import { channelCommand, webCommand } from "../../shared/commands";
-import type { ClientMsg, Conversation, Limits, Outbox, Parked, Scheduled, TitleRun, TurnModel, Usage } from "../../shared/protocol";
+import { CLAUDE_PROVIDER, type ClientMsg, type Conversation, type Limits, type Outbox, type Parked, type Scheduled, type TitleRun, type TurnModel, type Usage } from "../../shared/protocol";
 import { anthropic, holdFor } from "../../shared/limits";
 import { countdown, stamp, until, when } from "../lib/time";
 import type { Snapshot } from "../lib/broker";
@@ -621,7 +621,9 @@ function useCacheWarning(items: Item[], snap: Snapshot | null, channel: string |
     `Last model call ${new Date(state.expires - ttl.secs * 1000).toLocaleString()}; cache lived ${dur(ttl.secs * 1000)} (${ttl.note}).`,
     state.tokens === undefined
       ? "Token count unknown: last turn predates last_input_tokens."
-      : state.basis === "first"
+      : state.basis === "full"
+        ? `~${state.tokens.toLocaleString()} tokens: input of the last model call + its reply (~4 chars/token).`
+        : state.basis === "first"
         ? `~${state.tokens.toLocaleString()} tokens: input of the last turn's first model call + its reply (~4 chars/token).`
         : `~${state.tokens.toLocaleString()} tokens: input of the last model call (counts that turn's tool output too: overestimate).`,
   ].join("\n");
@@ -839,12 +841,14 @@ function SentAt({ iso }: { iso: string }) {
 function TurnInfo({ t }: { t: TurnModel }) {
   const tokens = t.input !== undefined && t.output !== undefined;
   const written = t.written ? `, ${tok(t.written)} written` : "";
+  const resent = " (+ the reply = what the next turn re-sends)";
+  const claude = t.provider === CLAUDE_PROVIDER;
   const title = [
     `Model: ${t.provider} · ${t.model}`,
     t.input !== undefined && `Input: ${t.input.toLocaleString()} tokens, summed over every model call this turn${t.cached !== undefined ? ` (${t.cached.toLocaleString()} cached)` : ""}`,
     t.written !== undefined && `Cache writes: ${t.written.toLocaleString()} tokens written to the prompt cache this turn`,
-    t.first !== undefined && `First model call: ${t.first.toLocaleString()} input tokens (+ the reply = what the next turn re-sends)`,
-    t.last !== undefined && `Last model call: ${t.last.toLocaleString()} input tokens (incl. this turn's tool output)`,
+    t.first !== undefined && `First model call: ${t.first.toLocaleString()} input tokens${claude ? "" : resent}`,
+    t.last !== undefined && `Last model call: ${t.last.toLocaleString()} input tokens${claude ? resent : " (incl. this turn's tool output)"}`,
     t.output !== undefined && `Output: ${t.output.toLocaleString()} tokens`,
     (t.subInput !== undefined || t.subOutput !== undefined) && `Of which subagents: ${(t.subInput ?? 0).toLocaleString()} in · ${(t.subOutput ?? 0).toLocaleString()} out`,
     t.ms !== undefined && `Turn took ${dur(t.ms)} (send to done)`,
