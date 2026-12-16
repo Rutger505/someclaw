@@ -1,5 +1,5 @@
 // Prompt-cache state of a conversation: has the provider's cache of its prefix likely expired since the last model call?
-import type { TurnModel } from "../../shared/protocol";
+import { CLAUDE_PROVIDER, type TurnModel } from "../../shared/protocol";
 import type { Item } from "./items";
 
 /** Anthropic's default cache lifetime: used when the provider has no cache_ttl set (or config couldn't be read). */
@@ -19,9 +19,10 @@ export type CacheState = {
   expires: number;
   /** Prefix the next send re-sends, in tokens. Absent for turns saved before last_input_tokens was stored. */
   tokens?: number;
-  /** first: the reply's turn's first model call + the reply (exact prefix: history keeps user messages + final answers).
+  /** full: the reply's turn's last model call + the reply (Claude Code: tool calls and results stay in context).
+   * first: its first model call + the reply (ZeroClaw: history keeps only user messages + final answers).
    * last: input of a turn's last model call (zeroclaw before patch 0027, channel turns); includes that turn's tool output. */
-  basis?: "first" | "last";
+  basis?: "full" | "first" | "last";
 };
 
 /** Rough tokens of a text: ~4 chars per token. */
@@ -29,8 +30,8 @@ export const textTokens = (text: string) => Math.ceil(text.length / 4);
 
 /**
  * Cache state after the conversation's last reply, or null without one (nothing cached yet).
- * Last model call ≈ the last reply's stored time (it ends the turn). Tokens: that reply's turn's first call + the reply;
- * else its last call; else the latest turn's last call.
+ * Last model call ≈ the last reply's stored time (it ends the turn). Tokens: that reply's turn's first call
+ * (Claude Code: last call) + the reply; else its last call; else the latest turn's last call.
  */
 export function cacheState(items: Item[], turns: TurnModel[], ttl: number): CacheState | null {
   // a turn is running: its model calls keep the cache warm
@@ -46,6 +47,7 @@ export function cacheState(items: Item[], turns: TurnModel[], ttl: number): Cach
     const at = parseSent(it.sent);
     if (isNaN(at)) return null;
     const expires = at + ttl * 1000;
+    if (it.turn?.provider === CLAUDE_PROVIDER && it.turn.last !== undefined) return { expires, tokens: it.turn.last + textTokens(it.text), basis: "full" };
     if (it.turn?.first !== undefined) return { expires, tokens: it.turn.first + textTokens(it.text), basis: "first" };
     const latest = [...turns].sort((a, b) => b.at - a.at).find((t) => t.last !== undefined)?.last;
     const tokens = it.turn?.last ?? latest;

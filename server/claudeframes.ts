@@ -1,7 +1,7 @@
 // Claude Agent SDK messages -> ZeroClaw-shaped /ws/chat frames (shared/protocol.ts GatewayEvent), so the broker's
 // onFrame/record/finish path, the tool logs and the UI work unchanged for claude-engine threads. Pure: one Translator
 // per conversation, fed every SDK message of its query in order.
-import type { GatewayEvent } from "../shared/protocol";
+import { CLAUDE_PROVIDER, type GatewayEvent } from "../shared/protocol";
 
 /** Loose SDK message: only the fields read here, so tests can build them by hand. */
 export type SdkMsg = { type: string; [k: string]: unknown };
@@ -166,7 +166,7 @@ export class Translator {
           type: "done",
           full_response: typeof m.result === "string" ? m.result : "",
           time: now.toISOString(),
-          provider: "claude-code",
+          provider: CLAUDE_PROVIDER,
           model,
           input_tokens: callInput(u),
           output_tokens: num(u.output_tokens),

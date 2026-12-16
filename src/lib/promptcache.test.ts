@@ -33,6 +33,11 @@ describe("cacheState", () => {
     const items: Item[] = [{ kind: "agent", text: "x".repeat(400), at: 1, sent, turn }];
     expect(cacheState(items, [turn], 300)).toEqual({ expires: at + 300_000, tokens: 20_100, basis: "first" });
   });
+  test("claude engine keeps tool output in context: last call + reply", () => {
+    const turn = { at: 1, provider: "claude-code", model: "m", last: 113_418, first: 25_660 };
+    const items: Item[] = [{ kind: "agent", text: "x".repeat(400), at: 1, sent, turn }];
+    expect(cacheState(items, [turn], 3600)).toEqual({ expires: at + 3_600_000, tokens: 113_518, basis: "full" });
+  });
   test("running turn: cache warm, no state", () => {
     const items: Item[] = [{ kind: "agent", text: "old", at: 1, sent }, { kind: "user", text: "go", sent }, { kind: "agent", text: "stream", live: true }];
     expect(cacheState(items, [], 300)).toBeNull();
