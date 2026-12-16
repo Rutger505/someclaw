@@ -117,9 +117,9 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
   useQuestionAlerts(list, openId, conv ? `${conv.name ?? "Rocky"} · Rocky` : "Rocky", open);
 
   useShortcuts((action, e) => {
-    // The list the user sees, in sidebar order: active, issue conversations, archived ones with activity, other archived
+    // The list the user sees, in sidebar order: archived ones with activity, active, issue conversations, other archived
     // ones only when open.
-    const shown = [...active, ...threads, ...surfaced];
+    const shown = [...surfaced, ...active, ...threads];
     const order = conv && !shown.includes(conv) ? [...shown, conv] : shown;
     const at = order.findIndex((c) => c.id === openId);
     switch (action) {
@@ -278,7 +278,7 @@ function Help({ onClose }: { onClose: () => void }) {
             </div>
           ))}
         </div>
-        <p className="mt-4 text-xs leading-relaxed text-muted">Numbers in the sidebar are the Ctrl+1-9 (conversations, then those under an issue) and Ctrl+Shift+1-9 (issues) targets. In a conversation started from an issue, Ctrl+Shift+1 shows that issue. Those only reach the page in an app window (Chromium --app / Omarchy web app); browser tabs keep them.</p>
+        <p className="mt-4 text-xs leading-relaxed text-muted">Numbers in the sidebar are the Ctrl+1-9 (archived ones that still need attention, conversations, then those under an issue) and Ctrl+Shift+1-9 (issues) targets. In a conversation started from an issue, Ctrl+Shift+1 shows that issue. Those only reach the page in an app window (Chromium --app / Omarchy web app); browser tabs keep them.</p>
       </div>
     </div>
   );

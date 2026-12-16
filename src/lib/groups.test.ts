@@ -8,7 +8,7 @@ const conv = (id: string, over: Partial<Conversation> = {}): Conversation => ({
   archived: true, unread: false, titleError: null, titleRuns: [], outbox: null, scheduled: [], ...over,
 });
 
-test("groups: archived with activity surface above Archived, idle + read stay in it", () => {
+test("groups: archived with activity surface on top and are numbered first, idle + read stay in Archived", () => {
   const list = [
     conv("a", { archived: false }),
     conv("busy", { status: "running" }),
@@ -22,6 +22,7 @@ test("groups: archived with activity surface above Archived, idle + read stay in
   expect(g.active.map((c) => c.id)).toEqual(["a"]);
   expect(g.surfaced.map((c) => c.id)).toEqual(["busy", "err", "queued", "sched", "unread"]);
   expect(g.archived.map((c) => c.id)).toEqual(["quiet"]);
+  expect(g.numbered.map((c) => c.id)).toEqual(["busy", "err", "queued", "sched", "unread", "a"]);
   expect(groups(null)).toEqual({ active: [], issues: [], threads: [], surfaced: [], archived: [], numbered: [] });
 });
 
