@@ -12,11 +12,11 @@ export type IssueRepo = { repo: string; issues: IssueEntry[] };
 const issueKey = (repo: string, number: number) => `${repo}#${number}`;
 
 /**
- * Sidebar sections in display order: `active`, the Issues section (`issues`, with each issue's non-archived conversations
- * under it, `threads` = those in that order), `surfaced`, Archived (`archived`). Conversations started from an issue never
- * show in `active`; archived ones follow the archive like any other. `surfaced`: archived but needs attention, shown right
- * above the Archived section (still archived, no Ctrl+N number); drops back into `archived` once idle + read.
- * `numbered`: Ctrl+1-9 targets, active first, then the issue conversations.
+ * Sidebar sections in display order: `surfaced`, `active`, the Issues section (`issues`, with each issue's non-archived conversations
+ * under it, `threads` = those in that order), Archived (`archived`). Conversations started from an issue never
+ * show in `active`; archived ones follow the archive like any other. `surfaced`: archived but needs attention, shown at
+ * the very top (still archived); drops back into `archived` once idle + read.
+ * `numbered`: Ctrl+1-9 targets, in display order: surfaced, active, then the issue conversations.
  */
 export function groups(list: Conversation[] | null, todos: Todos | null = null) {
   const active: Conversation[] = [];
@@ -59,5 +59,5 @@ export function groups(list: Conversation[] | null, todos: Todos | null = null) 
   let k = 0;
   for (const r of issues) for (const e of r.issues) if (e.todo) e.k = ++k <= 9 ? k : null;
   const threads = issues.flatMap((r) => r.issues.flatMap((i) => i.threads));
-  return { active, issues, threads, surfaced, archived, numbered: [...active, ...threads].slice(0, 9) };
+  return { active, issues, threads, surfaced, archived, numbered: [...surfaced, ...active, ...threads].slice(0, 9) };
 }

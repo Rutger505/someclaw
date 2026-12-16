@@ -195,19 +195,14 @@ export const Sidebar = forwardRef<SidebarHandle, Props>(function Sidebar({ usage
           <Results q={q} found={found} matches={matches} openId={openId} onOpen={onOpen} onJump={onJump} />
         ) : (
         <>
-        <div className="flex flex-col gap-0.5">
-          {active.map((c) => (
-            <Row key={c.id} c={c} n={num(c)} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />
-          ))}
-        </div>
-        <Issues todos={todos} issues={issues} open={issueOpen} onIssue={onIssue} thread={(c) => <Row key={c.id} c={c} n={num(c)} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />} />
-        {surfaced.length > 0 && (
-          <div className="mt-4 flex flex-col gap-0.5">
-            {surfaced.map((c) => (
-              <Row key={c.id} c={c} n={null} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />
+        {[surfaced, active].filter((g) => g.length > 0).map((g) => (
+          <div key={g === surfaced ? "surfaced" : "active"} className={`flex flex-col gap-0.5 ${g === active && surfaced.length > 0 ? "mt-4" : ""}`}>
+            {g.map((c) => (
+              <Row key={c.id} c={c} n={num(c)} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />
             ))}
           </div>
-        )}
+        ))}
+        <Issues todos={todos} issues={issues} open={issueOpen} onIssue={onIssue} thread={(c) => <Row key={c.id} c={c} n={num(c)} open={c.id === openId} onOpen={onOpen} onArchive={onArchive} />} />
         {archived.length > 0 && (
           <>
             <button
