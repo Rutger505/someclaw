@@ -9,7 +9,8 @@ test("brief: ZeroClaw tools keep the generic fields", () => {
 });
 
 test("brief: Claude Code tools", () => {
-  expect(brief("Bash", { command: "echo hi", description: "Say hi" })).toBe("echo hi");
+  expect(brief("Bash", { command: "echo hi", description: "Say hi" })).toBe("Say hi");
+  expect(brief("Bash", { command: "echo hi" })).toBe("echo hi");
   expect(brief("Read", { file_path: "/a.ts" })).toBe("/a.ts");
   expect(brief("Read", { file_path: "/a.ts", offset: 10, limit: 50 })).toBe("/a.ts:10-59");
   expect(brief("Read", { file_path: "/a.ts", offset: 10 })).toBe("/a.ts:10-");

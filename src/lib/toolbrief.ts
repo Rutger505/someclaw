@@ -16,7 +16,7 @@ export function brief(name: string, args: unknown): string {
   const where = (s: string) => (str(a.path) ? `${s} in ${a.path}` : s);
   switch (name) {
     case "Bash":
-      return str(a.command) ?? generic(a, args);
+      return str(a.description) ?? str(a.command) ?? generic(a, args);
     case "Read": {
       if (!path) break;
       const offset = num(a.offset);
