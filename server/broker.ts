@@ -2,10 +2,11 @@
 // reloads and closed browsers. Browsers talk to it over /someclaw/ws (shared/protocol.ts).
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { AGENT, api, chatSocket, checkToken, GATEWAY, GatewayError, gatewayDown, truncateSession, type GatewaySession } from "./gateway";
-import { appendTools, appendTurn, DIR, read, readTools, readTurns, save, state, truncateTools, truncateTurns, write, type Inflight } from "./state";
+import { appendTools, appendTurn, DIR, flush, read, readTools, readTurns, save, state, truncateTools, truncateTurns, write, type Inflight } from "./state";
 import { ClaudeStore } from "./claudestore";
 import { buildOptions, ClaudeSession, ensurePlugin, systemAppend, userContent } from "./claude";
 import { Translator, type SdkMsg } from "./claudeframes";
+import { isRateLimitFailure, resetAtMs, resetDelay } from "./clauderatelimit";
 import { Pending, type Queued } from "./claudequeue";
 import { askFrame, questionsOf, withAnswers } from "./claudeask";
 import type { CanUseTool, PermissionResult } from "@anthropic-ai/claude-agent-sdk";
@@ -686,6 +687,15 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   c.startChecks = 0;
   delete state.inflight[c.id];
   const failed = aborted || status === "error";
+  if (c.cl) {
+    clearTimeout(c.cl.rateLimitTimer);
+    c.cl.rateLimitTimer = undefined;
+    c.cl.rateLimitEventResetAt = c.cl.rateLimitResetAt = undefined;
+    c.cl.rateLimitFailure = false;
+    if (failed || claudeStore.get(c.id)?.rateLimitResetAt !== undefined) {
+      claudeStore.update(c.id, { rateLimitResetAt: undefined });
+    }
+  }
   const tools = c.tools;
   c.tools = [];
   const done = c.done;
@@ -811,6 +821,12 @@ type ClaudeConv = {
   pending: Pending;
   /** Open AskUserQuestion questions: request_id -> resolve(answer; null = no answer). */
   asks: Map<string, (answer: string | null) => void>;
+  /** Rate-limit event seen in this SDK query; persisted only after the turn actually fails for that limit. */
+  rateLimitEventResetAt?: number;
+  /** Persisted reset time while the failed turn is parked for automatic resume. */
+  rateLimitResetAt?: number;
+  rateLimitFailure?: boolean;
+  rateLimitTimer?: Timer;
   /** History length before the running turn's prompt (snapshots hide what's after until the turn ends). */
   base?: number;
   /** Stop sent: the turn ends with the interrupt's result (or the hard-stop fallback). */
@@ -882,7 +898,11 @@ function claudeConv(c: Conv): ClaudeConv {
 /** Idle claude conversation: `text` as a new turn. */
 function startClaude(c: Conv, text: string, extra: { time?: string } = {}) {
   const cl = claudeConv(c);
-  claudeStore.update(c.id, { resumes: 0 });
+  clearTimeout(cl.rateLimitTimer);
+  cl.rateLimitTimer = undefined;
+  cl.rateLimitEventResetAt = cl.rateLimitResetAt = undefined;
+  cl.rateLimitFailure = false;
+  claudeStore.update(c.id, { resumes: 0, rateLimitResetAt: undefined });
   begin(c, text, extra);
   try {
     const uuid = cl.session.push(userContent(text));
@@ -935,6 +955,18 @@ function foldIn(c: Conv, q: Queued) {
 
 function onClaude(c: Conv, m: SdkMsg) {
   const cl = c.cl!;
+  if (m.type === "rate_limit_event") {
+    const info = m.rate_limit_info;
+    const reset = resetAtMs(info);
+    cl.rateLimitEventResetAt = reset;
+    if (reset) {
+      const status = (info as { status?: unknown }).status;
+      if (c.status === "running" && !c.finishing) {
+        record(c, { type: "notice", message: `Claude Code rate limit ${String(status)}; reset ${new Date(reset).toISOString()}` });
+      }
+      console.log(`broker: ${c.id}: Claude Code rate-limit status ${String(status)}, reset ${new Date(reset).toISOString()}`);
+    }
+  }
   // the CLI is working on a turn (a queued one did start)
   if (Translator.activity(m) || m.subtype === "init" || m.subtype === "api_retry") clearTimeout(cl.startTimer);
   if (m.type === "system") {
@@ -966,9 +998,61 @@ function onClaude(c: Conv, m: SdkMsg) {
   for (const f of cl.tr.translate(m)) onFrame(c, f);
 }
 
+function armClaudeRateLimitResume(c: Conv, resetAt: number, announce = false) {
+  const cl = c.cl!;
+  clearTimeout(cl.rateLimitTimer);
+  cl.rateLimitResetAt = resetAt;
+  cl.rateLimitFailure = true;
+  if (announce) {
+    claudeStore.update(c.id, { rateLimitResetAt: resetAt });
+    flush(); // the process may restart at any point during a long wait
+    record(c, { type: "notice", message: `Claude Code rate limit reached; automatically resuming at ${new Date(resetAt).toISOString()}` });
+    console.warn(`broker: ${c.id}: Claude Code rate limit; turn parked until ${new Date(resetAt).toISOString()}`);
+  }
+  cl.rateLimitTimer = setTimeout(() => {
+    if (c.status !== "running" || c.finishing || cl.rateLimitResetAt !== resetAt) return;
+    if (Date.now() < resetAt) return armClaudeRateLimitResume(c, resetAt); // long timeout was capped; arm the remainder
+    cl.rateLimitTimer = undefined;
+    const inflight = state.inflight[c.id];
+    if (!inflight) {
+      cl.rateLimitResetAt = cl.rateLimitEventResetAt = undefined;
+      cl.rateLimitFailure = false;
+      claudeStore.update(c.id, { rateLimitResetAt: undefined });
+      console.error(`broker: ${c.id}: cannot resume parked rate-limit turn (inflight state missing)`);
+      record(c, { type: "error", message: "Claude Code rate-limit turn could not resume because its inflight state is missing" });
+      void finish(c, "error", "Claude Code rate-limit turn could not resume because its inflight state is missing");
+      return;
+    }
+    cl.rateLimitResetAt = cl.rateLimitEventResetAt = undefined;
+    cl.rateLimitFailure = false;
+    claudeStore.update(c.id, { rateLimitResetAt: undefined });
+    state.inflight[c.id] = { ...inflight, startedAt: Date.now() };
+    flush();
+    const prompt = `[someclaw: the Claude Code rate limit reset at ${new Date(resetAt).toISOString()}. Continue the interrupted request. First check the current state and effects of any actions that may have completed before the limit; do not blindly repeat them.]`;
+    try {
+      const uuid = cl.session.push(prompt);
+      cl.pending.started([uuid]);
+      record(c, { type: "user", content: prompt, time: new Date().toISOString(), uuid });
+    } catch (e) {
+      console.error(`broker: ${c.id}: failed to resume rate-limit turn: ${msg(e)}`);
+      record(c, { type: "error", message: `Claude Code rate-limit resume failed: ${msg(e)}` });
+      void finish(c, "error", `Claude Code rate-limit resume failed: ${msg(e)}`);
+      return;
+    }
+    record(c, { type: "notice", message: "Claude Code rate limit reset; resuming the interrupted turn" });
+    console.log(`broker: ${c.id}: Claude Code rate limit reset; resuming parked turn`);
+  }, resetDelay(resetAt));
+}
+
 function claudeResult(c: Conv, m: SdkMsg) {
   const cl = c.cl!;
   clearTimeout(cl.stopTimer);
+  if (isRateLimitFailure(m) && cl.rateLimitEventResetAt) {
+    cl.tr.reset();
+    armClaudeRateLimitResume(c, cl.rateLimitEventResetAt, true);
+    return;
+  }
+  cl.rateLimitEventResetAt = undefined;
   const streamed = cl.tr.pendingText.trim();
   const [f] = cl.tr.translate(m);
   const { folded, next } = cl.pending.settle();
@@ -1001,6 +1085,10 @@ function claudeResult(c: Conv, m: SdkMsg) {
 function claudeEnded(c: Conv, error: string | null) {
   const cl = c.cl!;
   clearTimeout(cl.stopTimer);
+  if (c.status === "running" && !c.finishing && cl.rateLimitFailure) {
+    console.warn(`broker: ${c.id}: Claude Code query closed while rate-limit turn is parked; preserving the scheduled resume`);
+    return;
+  }
   clearTimeout(cl.startTimer);
   for (const resolve of cl.asks.values()) resolve(null);
   const lost = cl.pending.clear();
@@ -1025,6 +1113,11 @@ function claudeEnded(c: Conv, error: string | null) {
 async function claudeAbort(c: Conv) {
   const cl = c.cl!;
   cl.tr.interrupted = true;
+  clearTimeout(cl.rateLimitTimer);
+  cl.rateLimitTimer = undefined;
+  cl.rateLimitEventResetAt = cl.rateLimitResetAt = undefined;
+  cl.rateLimitFailure = false;
+  claudeStore.update(c.id, { rateLimitResetAt: undefined });
   for (const resolve of cl.asks.values()) resolve(null);
   clearTimeout(cl.stopTimer);
   cl.stopTimer = setTimeout(() => {
@@ -1086,6 +1179,16 @@ function claudeRecover(id: string, r: Inflight) {
   c.startedAt = r.startedAt;
   cl.base = r.base ?? claudeStore.history(id).length;
   c.turn = [{ type: "user", content: r.text, time: r.time }];
+  if (typeof meta.rateLimitResetAt === "number" && Number.isFinite(meta.rateLimitResetAt)) {
+    cl.rateLimitResetAt = meta.rateLimitResetAt;
+    cl.rateLimitFailure = true;
+    const notice = `Claude Code rate limit reached; automatically resuming ${meta.rateLimitResetAt > Date.now() ? `at ${new Date(meta.rateLimitResetAt).toISOString()}` : "now"}`;
+    c.turn.push({ type: "notice", message: notice });
+    emit(id, { type: "notice", message: notice });
+    armClaudeRateLimitResume(c, meta.rateLimitResetAt);
+    console.log(`broker: ${id}: restored parked Claude Code rate-limit turn${meta.rateLimitResetAt > Date.now() ? ` until ${new Date(meta.rateLimitResetAt).toISOString()}` : ", resuming now"}`);
+    return;
+  }
   if (Date.now() - r.startedAt > RESUME_WINDOW_MS || resumes >= MAX_RESUMES || !meta.started) {
     const error = `turn lost on someclaw restart (${!meta.started ? "no claude session yet" : resumes >= MAX_RESUMES ? `resumed ${resumes} times already` : "started over 15 min ago"})`;
     console.error(`broker: ${id}: ${error}`);
