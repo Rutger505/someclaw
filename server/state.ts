@@ -72,6 +72,8 @@ export type ClaudeMeta = {
   started?: boolean;
   /** Restart resumes of the current turn (max 2); reset when a turn starts normally. */
   resumes?: number;
+  /** Claude Code rate-limit reset time in Unix milliseconds; the inflight turn resumes after this time. */
+  rateLimitResetAt?: number;
 };
 
 const FILE = `${DIR}/state.json`;
