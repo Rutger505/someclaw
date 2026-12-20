@@ -4,7 +4,8 @@ import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { AGENT, api, chatSocket, checkToken, GATEWAY, GatewayError, gatewayDown, truncateSession, type GatewaySession } from "./gateway";
 import { appendTools, appendTurn, DIR, flush, read, readTools, readTurns, save, state, truncateTools, truncateTurns, write, type Inflight } from "./state";
 import { ClaudeStore } from "./claudestore";
-import { buildOptions, ClaudeSession, ensurePlugin, repoRulesHooks, systemAppend, userContent } from "./claude";
+import { buildOptions, ClaudeSession, ensurePlugin, isShuttingDown, repoRulesHooks, systemAppend, userContent } from "./claude";
+import { resumePrompt } from "./claudebackground";
 import { RepoRules } from "./reporules";
 import { Translator, type SdkMsg } from "./claudeframes";
 import { isRateLimitFailure, rateLimitRecovery, resetAtMs, resetDelay, restoreAutonomousRecovery } from "./clauderatelimit";
@@ -845,7 +846,6 @@ const STOP_GRACE_MS = 15_000;
 /** Restart recovery (state.inflight): resumed when the turn started this recently, at most this often per turn. */
 const RESUME_WINDOW_MS = 15 * 60_000;
 const MAX_RESUMES = 2;
-const RESUME_PROMPT = "[someclaw restarted mid-turn and killed your process; continue where you left off. Tool calls in progress may or may not have completed: check their effect]";
 
 /** Engine of a conversation: claude when picked for it (or the new-conversation slot defaults to it); channels never. */
 function engineOf(id: string): Engine {
@@ -894,6 +894,7 @@ function claudeConv(c: Conv): ClaudeConv {
       },
       onMessage: (m) => onClaude(c, m),
       onEnd: (error) => claudeEnded(c, error),
+      onBackground: (tasks) => claudeStore.update(id, { background: tasks.length ? tasks : undefined }),
     }),
   };
   return (c.cl = cl);
@@ -994,6 +995,7 @@ function onClaude(c: Conv, m: SdkMsg) {
     // a turn the CLI started by itself: a steer that arrived after the last step of the previous one (stored with
     // it already), a background task finishing
     console.log(`broker: ${c.id}: claude started a turn on its own`);
+    cl.session.busy();
     begin(c, null, {}, true);
     record(c, { type: "notice", message: "Claude Code started a turn by itself (late steer or background task)" });
   }
@@ -1090,6 +1092,7 @@ function claudeResult(c: Conv, m: SdkMsg) {
 function claudeEnded(c: Conv, error: string | null) {
   const cl = c.cl!;
   clearTimeout(cl.stopTimer);
+  if (!isShuttingDown() && claudeStore.get(c.id)?.background) claudeStore.update(c.id, { background: undefined });
   if (c.status === "running" && !c.finishing && cl.rateLimitFailure) {
     console.warn(`broker: ${c.id}: Claude Code query closed while rate-limit turn is parked; preserving the scheduled resume`);
     return;
@@ -1200,10 +1203,12 @@ function claudeRecover(id: string, r: Inflight) {
     record(c, { type: "error", message: error });
     return void finish(c, "error", error);
   }
-  claudeStore.update(id, { resumes: resumes + 1 });
-  record(c, { type: "notice", message: `someclaw restarted mid-turn: resuming the claude session (${resumes + 1}/${MAX_RESUMES})` });
-  console.log(`broker: ${id}: claude turn was running when someclaw stopped, resuming (${resumes + 1}/${MAX_RESUMES})`);
-  cl.pending.started([cl.session.push(RESUME_PROMPT)]);
+  const killed = meta.background ?? [];
+  claudeStore.update(id, { resumes: resumes + 1, background: undefined });
+  const what = r.background ? `and killed ${killed.length} background task(s)` : "mid-turn";
+  record(c, { type: "notice", message: `someclaw restarted ${what}: resuming the claude session (${resumes + 1}/${MAX_RESUMES})` });
+  console.log(`broker: ${id}: ${r.background ? `${killed.length} background task(s) were live` : "claude turn was running"} when someclaw stopped, resuming (${resumes + 1}/${MAX_RESUMES})`);
+  cl.pending.started([cl.session.push(resumePrompt(killed, !r.background))]);
 }
 
 // ---------- channel conversations (zeroclaw-patches 0016) ----------
@@ -1668,10 +1673,16 @@ function recoverInflight() {
     const meta = claudeStore.get(id)!;
     if (engineOf(id) !== "claude" || state.inflight[id]) continue;
     const recovery = restoreAutonomousRecovery(meta.rateLimitResetAt, meta.last_activity);
-    if (!recovery) continue;
-    state.inflight[id] = recovery;
-    restored = true;
-    console.log(`broker: ${id}: restored autonomous Claude Code rate-limit recovery after restart`);
+    if (recovery) {
+      state.inflight[id] = recovery;
+      restored = true;
+      console.log(`broker: ${id}: restored autonomous Claude Code rate-limit recovery after restart`);
+    } else if (meta.background?.length && meta.started) {
+      const now = new Date();
+      state.inflight[id] = { text: "", autonomous: true, background: true, startedAt: now.getTime(), time: now.toISOString() };
+      restored = true;
+      console.log(`broker: ${id}: idle with ${meta.background.length} background task(s) when someclaw stopped, resuming`);
+    }
   }
   if (restored) save();
   for (const [id, r] of Object.entries(state.inflight)) {

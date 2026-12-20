@@ -2,19 +2,19 @@
 // can start turns, steer the running one (no priority: folded in) or queue one after it (priority later) on the same
 // Claude Code process. The broker translates its messages into gateway-shaped frames (server/claudeframes.ts).
 // Created lazily on a conversation's first turn (sessionId = conversation id; later queries `resume` it), closed after
-// IDLE_MS without a turn (one native claude process each, the VM has 6 GB) and on shutdown.
+// IDLE_MS without a turn (one native claude process each, the VM has 6 GB; kept longer while background tasks run,
+// server/claudebackground.ts) and on shutdown.
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { extname } from "node:path";
 import { query as sdkQuery, type CanUseTool, type HookCallback, type Options, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { splitAttachments } from "../shared/attachments";
 import type { SdkMsg } from "./claudeframes";
+import { idleDelay, liveBackground } from "./claudebackground";
 import { rulesMessage, type RepoRules } from "./reporules";
 
 export const CLAUDE_MODEL = process.env.SOMECLAW_CLAUDE_MODEL || "opus";
 export const CLAUDE_CWD = process.env.SOMECLAW_CLAUDE_CWD || "/home/zeroclaw/Source";
 export const CLAUDE_WORKSPACE = process.env.SOMECLAW_CLAUDE_WORKSPACE || "/home/zeroclaw/.zeroclaw/agents/rocky/workspace";
-/** No turn this long: the query (and its claude process) is closed; the next turn resumes the session. */
-export const IDLE_MS = 5 * 60_000;
 const PROMPT_NOTE = `${import.meta.dir}/claude-prompt.md`;
 const WORKSPACE_FILES = ["SOUL.md", "IDENTITY.md", "USER.md", "AGENTS.md", "TOOLS.md"];
 
@@ -143,12 +143,17 @@ export type Handlers = {
   onMessage(m: SdkMsg): void;
   /** The query ended: closed by us (null) or failed. Pushes after this start a new query. */
   onEnd(error: string | null): void;
+  /** The live background tasks changed (descriptions; empty: none left). */
+  onBackground(tasks: string[]): void;
   canUseTool: CanUseTool;
   /** Options for a new query (resume or not, fresh system prompt). */
   options(abort: AbortController, canUseTool: CanUseTool): Options;
 };
 
 const sessions = new Set<ClaudeSession>();
+let shuttingDown = false;
+/** closeAll ran: background tasks die with the processes but stay recorded, so the restart resumes those threads. */
+export const isShuttingDown = () => shuttingDown;
 
 export class ClaudeSession {
   private q: Query | null = null;
@@ -157,7 +162,9 @@ export class ClaudeSession {
   private closing = false;
   private abort: AbortController | null = null;
   private idleTimer: Timer | undefined;
+  private idleWanted = false;
   private startedAt = 0;
+  private tasks: string[] = [];
 
   constructor(
     readonly id: string,
@@ -172,6 +179,7 @@ export class ClaudeSession {
   /** Sends a user message (starting the query if needed); returns its uuid (stamped back on the turn consuming it). */
   push(content: Content, priority?: "later"): string {
     clearTimeout(this.idleTimer);
+    this.idleWanted = false;
     const uuid = crypto.randomUUID();
     this.inbox.push({ type: "user", message: { role: "user", content: content as SDKUserMessage["message"]["content"] }, parent_tool_use_id: null, uuid: uuid as `${string}-${string}-${string}-${string}-${string}`, ...(priority && { priority }) });
     if (!this.q) this.start();
@@ -202,7 +210,11 @@ export class ClaudeSession {
   private async read(q: Query) {
     let error: string | null = null;
     try {
-      for await (const m of q) this.h.onMessage(m as unknown as SdkMsg);
+      for await (const m of q) {
+        const live = liveBackground(m as { type?: unknown });
+        if (live) this.backgroundChanged(live);
+        this.h.onMessage(m as unknown as SdkMsg);
+      }
     } catch (e) {
       error = (e as Error).message || String(e);
     }
@@ -212,6 +224,8 @@ export class ClaudeSession {
     this.wake = null;
     sessions.delete(this);
     clearTimeout(this.idleTimer);
+    this.idleWanted = false;
+    this.tasks = [];
     const lived = Math.round((Date.now() - this.startedAt) / 1000);
     if (error && !this.closing) console.error(`claude: ${this.id}: query failed after ${lived}s: ${error}`);
     else console.log(`claude: ${this.id}: query closed after ${lived}s`);
@@ -225,11 +239,33 @@ export class ClaudeSession {
     await this.q.interrupt();
   }
 
-  /** No turn running: closes the query after IDLE_MS (a push cancels it). */
-  idle(ms = IDLE_MS) {
+  /** Claude started a turn by itself (background task done, late steer): no idle close mid-turn. */
+  busy() {
+    clearTimeout(this.idleTimer);
+    this.idleWanted = false;
+  }
+
+  get background(): readonly string[] {
+    return this.tasks;
+  }
+
+  private backgroundChanged(live: string[]) {
+    const was = this.tasks.length;
+    this.tasks = live;
+    console.log(`claude: ${this.id}: ${live.length} background task(s) live${live.length ? `: ${live.join(", ")}` : ""}`);
+    this.h.onBackground(live);
+    if (this.idleWanted && (was > 0) !== (live.length > 0)) this.idle();
+  }
+
+  /** No turn running: closes the query after IDLE_MS, or the background cap while background tasks live (they die with
+   * the process, and Claude starts a turn when one finishes). A push cancels it. */
+  idle() {
     clearTimeout(this.idleTimer);
     if (!this.q) return;
-    this.idleTimer = setTimeout(() => this.close(`idle ${Math.round(ms / 1000)}s`), ms);
+    this.idleWanted = true;
+    const ms = idleDelay(this.tasks.length);
+    const why = this.tasks.length ? `idle ${Math.round(ms / 1000)}s, ${this.tasks.length} background task(s) still live, killed` : `idle ${Math.round(ms / 1000)}s`;
+    this.idleTimer = setTimeout(() => this.close(why), ms);
   }
 
   /** Ends the query: input closed, then (hard, or still alive after 5 s) the process killed. */
@@ -249,5 +285,6 @@ export class ClaudeSession {
 
 /** Shutdown: kill every claude process now (their transcripts stay; running turns resume after the restart). */
 export function closeAll(reason: string) {
+  shuttingDown = true;
   for (const s of sessions) s.close(reason, true);
 }
