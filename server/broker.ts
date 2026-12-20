@@ -4,7 +4,8 @@ import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { AGENT, api, chatSocket, checkToken, GATEWAY, GatewayError, gatewayDown, truncateSession, type GatewaySession } from "./gateway";
 import { appendTools, appendTurn, DIR, flush, read, readTools, readTurns, save, state, truncateTools, truncateTurns, write, type Inflight } from "./state";
 import { ClaudeStore } from "./claudestore";
-import { buildOptions, ClaudeSession, ensurePlugin, systemAppend, userContent } from "./claude";
+import { buildOptions, ClaudeSession, ensurePlugin, repoRulesHooks, systemAppend, userContent } from "./claude";
+import { RepoRules } from "./reporules";
 import { Translator, type SdkMsg } from "./claudeframes";
 import { isRateLimitFailure, resetAtMs, resetDelay } from "./clauderatelimit";
 import { Pending, type Queued } from "./claudequeue";
@@ -878,6 +879,7 @@ function claudeConv(c: Conv): ClaudeConv {
   const id = c.id;
   const canUseTool: CanUseTool = async (tool, input, opts) =>
     tool === "AskUserQuestion" ? claudeAsk(c, input, opts.toolUseID, opts.signal) : { behavior: "allow", updatedInput: input };
+  const rules = new RepoRules(id, claudeStore.get(id)?.rules, (keys) => claudeStore.update(id, { rules: keys }));
   const cl: ClaudeConv = {
     tr: new Translator(),
     pending: new Pending(),
@@ -886,7 +888,7 @@ function claudeConv(c: Conv): ClaudeConv {
       canUseTool,
       options: (abort, canUseTool) => {
         const meta = claudeStore.ensure(id);
-        return buildOptions({ id, resume: !!meta.started, append: systemAppend(), plugin: ensurePlugin(DIR), canUseTool, abort });
+        return buildOptions({ id, resume: !!meta.started, append: systemAppend(), plugin: ensurePlugin(DIR), canUseTool, abort, hooks: repoRulesHooks(rules) });
       },
       onMessage: (m) => onClaude(c, m),
       onEnd: (error) => claudeEnded(c, error),

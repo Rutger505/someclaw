@@ -74,6 +74,8 @@ export type ClaudeMeta = {
   resumes?: number;
   /** Claude Code rate-limit reset time in Unix milliseconds; the inflight turn resumes after this time. */
   rateLimitResetAt?: number;
+  /** Content keys of the repo rules in the main context (server/reporules.ts); cleared on compaction. */
+  rules?: string[];
 };
 
 const FILE = `${DIR}/state.json`;

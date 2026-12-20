@@ -6,3 +6,4 @@
 - Skills are `rocky:<name>` (Skill tool). A skill's `repo_docs` frontmatter file is not appended automatically here: read it yourself.
 - Not available here: cron_* tools, send_via, model_switch, sessions_* (use the someclaw-thread skill/CLI for other threads). When a task needs a ZeroClaw-only capability, say so instead of working around it.
 - Restarting someclaw (bin/deploy of server code) kills this turn's process; someclaw resumes the turn automatically with a note. Check the effect of tool calls that were in flight.
+- Repo rules: someclaw adds a repo's CLAUDE.md/AGENTS.md the first time a tool call touches that repo; a first changing call is held back once for it. Check the call against the rules, then retry.
