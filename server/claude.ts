@@ -4,7 +4,7 @@
 // Created lazily on a conversation's first turn (sessionId = conversation id; later queries `resume` it), closed after
 // IDLE_MS without a turn (one native claude process each, the VM has 6 GB; kept longer while background tasks run,
 // server/claudebackground.ts) and on shutdown.
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { extname } from "node:path";
 import { query as sdkQuery, type CanUseTool, type HookCallback, type Options, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { splitAttachments } from "../shared/attachments";
@@ -14,9 +14,7 @@ import { rulesMessage, type RepoRules } from "./reporules";
 
 export const CLAUDE_MODEL = process.env.SOMECLAW_CLAUDE_MODEL || "opus";
 export const CLAUDE_CWD = process.env.SOMECLAW_CLAUDE_CWD || "/home/zeroclaw/Source";
-export const CLAUDE_WORKSPACE = process.env.SOMECLAW_CLAUDE_WORKSPACE || "/home/zeroclaw/.zeroclaw/agents/rocky/workspace";
 const PROMPT_NOTE = `${import.meta.dir}/claude-prompt.md`;
-const WORKSPACE_FILES = ["SOUL.md", "IDENTITY.md", "USER.md", "AGENTS.md", "TOOLS.md"];
 
 const readText = (path: string): string | null => {
   try {
@@ -27,36 +25,10 @@ const readText = (path: string): string | null => {
   }
 };
 
-/** System prompt append: the engine note + rocky's workspace files, each under `# <file>`. Read fresh per query. */
-export function systemAppend(read: (path: string) => string | null = readText, workspace = CLAUDE_WORKSPACE, note = PROMPT_NOTE): string {
-  const parts = [read(note)?.trim() ?? ""];
-  for (const f of WORKSPACE_FILES) {
-    const text = read(`${workspace}/${f}`)?.trim();
-    if (text) parts.push(`# ${f}\n\n${text}`);
-  }
-  return parts.filter(Boolean).join("\n\n");
-}
-
-/** Plugin dir in someclaw's state dir exposing rocky's workspace skills as `rocky:<name>` (skills = symlink, verified
- * to load through it). Idempotent; returns the dir. */
-export function ensurePlugin(stateDir: string, workspace = CLAUDE_WORKSPACE): string {
-  const dir = `${stateDir}/claude-plugin`;
-  mkdirSync(`${dir}/.claude-plugin`, { recursive: true, mode: 0o700 });
-  const manifest = `${dir}/.claude-plugin/plugin.json`;
-  const json = JSON.stringify({ name: "rocky", version: "0.0.0" });
-  if (!existsSync(manifest) || readFileSync(manifest, "utf8") !== json) writeFileSync(manifest, json);
-  const link = `${dir}/skills`;
-  const target = `${workspace}/skills`;
-  let current: string | null = null;
-  try {
-    current = lstatSync(link).isSymbolicLink() ? readlinkSync(link) : "(not a symlink)";
-  } catch {}
-  if (current !== target) {
-    if (current !== null) unlinkSync(link);
-    symlinkSync(target, link);
-    console.log(`claude: plugin skills linked to ${target}`);
-  }
-  return dir;
+/** System prompt append: someclaw's engine note, read fresh per query. Rocky's instructions and skills come from the
+ * user settings (~/.claude/CLAUDE.md + skills, zeroclaw-config's agent-instructions), same as T3 Code and a terminal. */
+export function systemAppend(read: (path: string) => string | null = readText, note = PROMPT_NOTE): string {
+  return read(note)?.trim() ?? "";
 }
 
 /** Hooks feeding `rules` (server/reporules.ts): repo rules before a call's first touch of a repo, Claude Code's own
@@ -90,13 +62,12 @@ export function repoRulesHooks(rules: RepoRules): Options["hooks"] {
 }
 
 /** Query options. resume: a transcript exists already (continue it), else a new session with the conversation id. */
-export function buildOptions(o: { id: string; resume: boolean; append: string; plugin: string; canUseTool: CanUseTool; abort: AbortController; hooks?: Options["hooks"]; model?: string; cwd?: string }): Options {
+export function buildOptions(o: { id: string; resume: boolean; append: string; canUseTool: CanUseTool; abort: AbortController; hooks?: Options["hooks"]; model?: string; cwd?: string }): Options {
   return {
     ...(o.resume ? { resume: o.id } : { sessionId: o.id }),
     model: o.model ?? CLAUDE_MODEL,
     cwd: o.cwd ?? CLAUDE_CWD,
-    settingSources: ["project"],
-    plugins: [{ type: "local", path: o.plugin }],
+    settingSources: ["user", "project", "local"],
     permissionMode: "bypassPermissions",
     allowDangerouslySkipPermissions: true,
     includePartialMessages: true,

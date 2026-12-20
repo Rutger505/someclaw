@@ -4,7 +4,7 @@ import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { AGENT, api, chatSocket, checkToken, GATEWAY, GatewayError, gatewayDown, truncateSession, type GatewaySession } from "./gateway";
 import { appendTools, appendTurn, DIR, flush, read, readTools, readTurns, save, state, truncateTools, truncateTurns, write, type Inflight } from "./state";
 import { ClaudeStore } from "./claudestore";
-import { buildOptions, ClaudeSession, ensurePlugin, isShuttingDown, repoRulesHooks, systemAppend, userContent } from "./claude";
+import { buildOptions, ClaudeSession, isShuttingDown, repoRulesHooks, systemAppend, userContent } from "./claude";
 import { resumePrompt } from "./claudebackground";
 import { RepoRules } from "./reporules";
 import { Translator, type SdkMsg } from "./claudeframes";
@@ -890,7 +890,7 @@ function claudeConv(c: Conv): ClaudeConv {
       canUseTool,
       options: (abort, canUseTool) => {
         const meta = claudeStore.ensure(id);
-        return buildOptions({ id, resume: !!meta.started, append: systemAppend(), plugin: ensurePlugin(DIR), canUseTool, abort, hooks: repoRulesHooks(rules) });
+        return buildOptions({ id, resume: !!meta.started, append: systemAppend(), canUseTool, abort, hooks: repoRulesHooks(rules) });
       },
       onMessage: (m) => onClaude(c, m),
       onEnd: (error) => claudeEnded(c, error),
