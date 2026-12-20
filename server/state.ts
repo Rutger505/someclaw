@@ -126,6 +126,8 @@ export function truncateTurns(id: string, keep: number) {
 export type Inflight = {
   /** What the user typed (fork context not included). */
   text: string;
+  /** Claude Code started this turn itself (for example, a background task or late steer). */
+  autonomous?: boolean;
   fork?: ForkRef;
   /** ms epoch the gateway turn started. */
   startedAt: number;

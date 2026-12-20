@@ -20,6 +20,20 @@ export function isRateLimitFailure(message: { [key: string]: unknown }): boolean
 /** setTimeout caps delays at 2^31-1; callers re-arm when a farther reset is still in the future. */
 export const MAX_RESET_TIMER_MS = 2_147_000_000;
 
+export type ClaudeRecovery = { text: string; autonomous?: boolean; startedAt: number; time: string; base?: number };
+
+/** A turn started by Claude Code itself can be recovered without fabricating a user prompt. */
+export function rateLimitRecovery(inflight: ClaudeRecovery | undefined): ClaudeRecovery | undefined {
+  return inflight && (inflight.text.length > 0 || inflight.autonomous) ? inflight : undefined;
+}
+
+/** Pre-fix parked autonomous turns have a persisted reset time but no inflight entry. */
+export function restoreAutonomousRecovery(resetAt: unknown, lastActivity: string, now = Date.now()): ClaudeRecovery | undefined {
+  if (typeof resetAt !== "number" || !Number.isFinite(resetAt)) return;
+  const startedAt = Date.parse(lastActivity);
+  return { text: "", autonomous: true, startedAt: Number.isFinite(startedAt) ? startedAt : now, time: lastActivity };
+}
+
 export function resetDelay(resetAt: number, now = Date.now()): number {
   return Math.min(Math.max(0, resetAt - now), MAX_RESET_TIMER_MS);
 }
