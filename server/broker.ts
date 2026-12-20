@@ -7,7 +7,7 @@ import { ClaudeStore } from "./claudestore";
 import { buildOptions, ClaudeSession, ensurePlugin, repoRulesHooks, systemAppend, userContent } from "./claude";
 import { RepoRules } from "./reporules";
 import { Translator, type SdkMsg } from "./claudeframes";
-import { isRateLimitFailure, resetAtMs, resetDelay } from "./clauderatelimit";
+import { isRateLimitFailure, rateLimitRecovery, resetAtMs, resetDelay, restoreAutonomousRecovery } from "./clauderatelimit";
 import { Pending, type Queued } from "./claudequeue";
 import { askFrame, questionsOf, withAnswers } from "./claudeask";
 import type { CanUseTool, PermissionResult } from "@anthropic-ai/claude-agent-sdk";
@@ -767,7 +767,7 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
 
 /** Running-turn state for a new turn: prompt shown (the gateway stores it only at turn end) and kept in state.inflight.
  * text null: channel turn (its prompt is in the history from the start, the socket reattaches by itself). */
-function begin(c: Conv, text: string | null, extra: { next_turn?: true; time?: string } = {}) {
+function begin(c: Conv, text: string | null, extra: { next_turn?: true; time?: string } = {}, autonomous = false) {
   c.gen = (c.gen ?? 0) + 1;
   c.status = "running";
   c.error = null;
@@ -784,13 +784,15 @@ function begin(c: Conv, text: string | null, extra: { next_turn?: true; time?: s
   c.restore = [];
   c.resumeMark = c.expectUntil = undefined;
   if (c.cl) c.cl.base = claudeStore.history(c.id).length;
-  if (text !== null) {
+  if (text !== null || autonomous) {
     const time = extra.time ?? new Date(c.startedAt).toISOString(); // time: prompt of an adopted turn
-    state.inflight[c.id] = { text, startedAt: c.startedAt, time, ...(c.cl && { base: c.cl.base }) };
-    if (c.cl) claudeStore.append(c.id, "user", text, time);
-    noteFirst(c.id, text);
+    state.inflight[c.id] = { text: text ?? "", ...(autonomous && { autonomous: true }), startedAt: c.startedAt, time, ...(c.cl && { base: c.cl.base }) };
+    if (c.cl && text !== null) claudeStore.append(c.id, "user", text, time);
+    if (text !== null) {
+      noteFirst(c.id, text);
+      record(c, { type: "user", content: text, time, ...extra });
+    }
     save();
-    record(c, { type: "user", content: text, time, ...extra });
   }
   broadcastList();
 }
@@ -992,7 +994,7 @@ function onClaude(c: Conv, m: SdkMsg) {
     // a turn the CLI started by itself: a steer that arrived after the last step of the previous one (stored with
     // it already), a background task finishing
     console.log(`broker: ${c.id}: claude started a turn on its own`);
-    begin(c, null);
+    begin(c, null, {}, true);
     record(c, { type: "notice", message: "Claude Code started a turn by itself (late steer or background task)" });
   }
   if (m.type === "assistant" && !parent && Array.isArray(m.user_message_uuids)) for (const q of cl.pending.consumed(m.user_message_uuids.map(String))) foldIn(c, q);
@@ -1015,7 +1017,8 @@ function armClaudeRateLimitResume(c: Conv, resetAt: number, announce = false) {
     if (c.status !== "running" || c.finishing || cl.rateLimitResetAt !== resetAt) return;
     if (Date.now() < resetAt) return armClaudeRateLimitResume(c, resetAt); // long timeout was capped; arm the remainder
     cl.rateLimitTimer = undefined;
-    const inflight = state.inflight[c.id];
+    const storedInflight = state.inflight[c.id];
+    const inflight = rateLimitRecovery(storedInflight) ?? (cl.rateLimitFailure && c.startedAt ? restoreAutonomousRecovery(resetAt, new Date(c.startedAt).toISOString()) : undefined);
     if (!inflight) {
       cl.rateLimitResetAt = cl.rateLimitEventResetAt = undefined;
       cl.rateLimitFailure = false;
@@ -1030,7 +1033,7 @@ function armClaudeRateLimitResume(c: Conv, resetAt: number, announce = false) {
     claudeStore.update(c.id, { rateLimitResetAt: undefined });
     state.inflight[c.id] = { ...inflight, startedAt: Date.now() };
     flush();
-    const prompt = `[someclaw: the Claude Code rate limit reset at ${new Date(resetAt).toISOString()}. Continue the interrupted request. First check the current state and effects of any actions that may have completed before the limit; do not blindly repeat them.]`;
+    const prompt = `[someclaw: the Claude Code rate limit reset at ${new Date(resetAt).toISOString()}. Continue the interrupted ${inflight.autonomous ? "Claude Code task" : "request"}. First check the current state and effects of any actions that may have completed before the limit; do not blindly repeat them.]`;
     try {
       const uuid = cl.session.push(prompt);
       cl.pending.started([uuid]);
@@ -1180,7 +1183,7 @@ function claudeRecover(id: string, r: Inflight) {
   c.status = "running";
   c.startedAt = r.startedAt;
   cl.base = r.base ?? claudeStore.history(id).length;
-  c.turn = [{ type: "user", content: r.text, time: r.time }];
+  c.turn = r.autonomous ? [] : [{ type: "user", content: r.text ?? "", time: r.time }];
   if (typeof meta.rateLimitResetAt === "number" && Number.isFinite(meta.rateLimitResetAt)) {
     cl.rateLimitResetAt = meta.rateLimitResetAt;
     cl.rateLimitFailure = true;
@@ -1660,6 +1663,17 @@ function replayed(c: Conv) {
 
 /** Turns that were running when someclaw stopped: reattached (or their reply read) once the gateway answers. */
 function recoverInflight() {
+  let restored = false;
+  for (const id of claudeStore.ids()) {
+    const meta = claudeStore.get(id)!;
+    if (engineOf(id) !== "claude" || state.inflight[id]) continue;
+    const recovery = restoreAutonomousRecovery(meta.rateLimitResetAt, meta.last_activity);
+    if (!recovery) continue;
+    state.inflight[id] = recovery;
+    restored = true;
+    console.log(`broker: ${id}: restored autonomous Claude Code rate-limit recovery after restart`);
+  }
+  if (restored) save();
   for (const [id, r] of Object.entries(state.inflight)) {
     if (engineOf(id) === "claude") {
       claudeRecover(id, r);
@@ -2314,7 +2328,7 @@ export const claudeCli = {
       const m = claudeStore.get(id)!;
       if (c?.status !== "running") return [];
       const r = state.inflight[id];
-      return [{ session_id: id, created_at: m.created_at, last_activity: m.last_activity, message_count: m.message_count, ...(r && { prompt: r.text, prompt_at: r.time }), engine: "claude" as const }];
+      return [{ session_id: id, created_at: m.created_at, last_activity: m.last_activity, message_count: m.message_count, ...(r?.text && !r.autonomous && { prompt: r.text, prompt_at: r.time }), engine: "claude" as const }];
     }),
   messages: (id: string) => (claudeStore.has(id) ? { session_id: id, messages: claudeStore.history(id), session_persistence: true } : null),
 };
