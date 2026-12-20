@@ -74,6 +74,8 @@ export type ClaudeMeta = {
   resumes?: number;
   /** Claude Code rate-limit reset time in Unix milliseconds; the inflight turn resumes after this time. */
   rateLimitResetAt?: number;
+  /** Live background tasks of the claude process (descriptions); kept across a restart, which kills them, to resume. */
+  background?: string[];
   /** Content keys of the repo rules in the main context (server/reporules.ts); cleared on compaction. */
   rules?: string[];
 };
@@ -128,6 +130,8 @@ export type Inflight = {
   text: string;
   /** Claude Code started this turn itself (for example, a background task or late steer). */
   autonomous?: boolean;
+  /** Restored after a restart killed background tasks of an idle claude thread (ClaudeMeta.background). */
+  background?: boolean;
   fork?: ForkRef;
   /** ms epoch the gateway turn started. */
   startedAt: number;
