@@ -5,9 +5,10 @@
 // IDLE_MS without a turn (one native claude process each, the VM has 6 GB) and on shutdown.
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { extname } from "node:path";
-import { query as sdkQuery, type CanUseTool, type Options, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { query as sdkQuery, type CanUseTool, type HookCallback, type Options, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { splitAttachments } from "../shared/attachments";
 import type { SdkMsg } from "./claudeframes";
+import { rulesMessage, type RepoRules } from "./reporules";
 
 export const CLAUDE_MODEL = process.env.SOMECLAW_CLAUDE_MODEL || "opus";
 export const CLAUDE_CWD = process.env.SOMECLAW_CLAUDE_CWD || "/home/zeroclaw/Source";
@@ -58,8 +59,38 @@ export function ensurePlugin(stateDir: string, workspace = CLAUDE_WORKSPACE): st
   return dir;
 }
 
+/** Hooks feeding `rules` (server/reporules.ts): repo rules before a call's first touch of a repo, Claude Code's own
+ * loads and compactions tracked so nothing is added twice or lost. Also fires for subagents (agent_id). */
+export function repoRulesHooks(rules: RepoRules): Options["hooks"] {
+  const ok = { continue: true } as const;
+  const preToolUse: HookCallback = async (input) => {
+    if (input.hook_event_name !== "PreToolUse") return ok;
+    const d = rules.check(input.agent_id ?? "", input.tool_name, input.tool_input, input.cwd);
+    if (!d.rules.length) return ok;
+    const text = rulesMessage(d);
+    return {
+      hookSpecificOutput: d.block
+        ? { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: text }
+        : { hookEventName: "PreToolUse", additionalContext: text },
+    };
+  };
+  const event: HookCallback = async (input) => {
+    const agent = input.agent_id ?? "";
+    if (input.hook_event_name === "InstructionsLoaded") rules.loaded(agent, input.file_path);
+    else if (input.hook_event_name === "PostCompact") rules.compacted(agent);
+    else if (input.hook_event_name === "SubagentStop") rules.ended(input.agent_id);
+    return ok;
+  };
+  return {
+    PreToolUse: [{ hooks: [preToolUse] }],
+    InstructionsLoaded: [{ hooks: [event] }],
+    PostCompact: [{ hooks: [event] }],
+    SubagentStop: [{ hooks: [event] }],
+  };
+}
+
 /** Query options. resume: a transcript exists already (continue it), else a new session with the conversation id. */
-export function buildOptions(o: { id: string; resume: boolean; append: string; plugin: string; canUseTool: CanUseTool; abort: AbortController; model?: string; cwd?: string }): Options {
+export function buildOptions(o: { id: string; resume: boolean; append: string; plugin: string; canUseTool: CanUseTool; abort: AbortController; hooks?: Options["hooks"]; model?: string; cwd?: string }): Options {
   return {
     ...(o.resume ? { resume: o.id } : { sessionId: o.id }),
     model: o.model ?? CLAUDE_MODEL,
@@ -71,6 +102,7 @@ export function buildOptions(o: { id: string; resume: boolean; append: string; p
     includePartialMessages: true,
     canUseTool: o.canUseTool,
     abortController: o.abort,
+    ...(o.hooks && { hooks: o.hooks }),
     systemPrompt: { type: "preset", preset: "claude_code", append: o.append, excludeDynamicSections: true },
     stderr: (data) => console.debug(`claude: ${o.id}: stderr: ${data.trimEnd().slice(0, 500)}`),
   };
