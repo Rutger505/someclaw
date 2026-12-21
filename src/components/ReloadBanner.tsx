@@ -1,11 +1,10 @@
 import { RefreshCw, TriangleAlert, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import type { ClientMsg, Delivered } from "../../shared/protocol";
 import { useTransient } from "../lib/autodismiss";
 import { useConfigStatus } from "../lib/pushed";
 import { reloadBanner } from "../lib/reloadstatus";
+import type { Deliver } from "../lib/broker";
 
-type Deliver = (m: ClientMsg & Delivered, quiet?: boolean, onAck?: () => void) => Promise<void>;
 
 /**
  * Same signals as the official dashboard's ReloadBanner: config writes that only apply after a gateway reload
@@ -34,7 +33,7 @@ export function ReloadBanner({ busy, deliver }: { busy: boolean; deliver: Delive
     setMine("sent");
     setReloadError(null);
     console.info("reload: asking the server to reload the gateway");
-    deliver({ type: "reload" }, true, () => setMine("acked")).then(
+    deliver({ type: "reload" }, { quiet: true, onAck: () => setMine("acked") }).then(
       () => console.info("reload: gateway healthy again"),
       (e: Error) => {
         console.warn("reload: failed:", e.message);

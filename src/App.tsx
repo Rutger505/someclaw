@@ -4,6 +4,7 @@ import { clearToken, getToken, pair, pollPairing, requestPairing } from "./lib/g
 import { cacheClear } from "./lib/cache";
 import { useVersionReload } from "./lib/useVersionReload";
 import { useBroker } from "./lib/broker";
+import type { ClientMsg } from "../shared/protocol";
 import { COMPOSER_KEYS, KEYMAP, useShortcuts } from "./lib/shortcuts";
 import { fieldKeepsPageKeys } from "./lib/scroll";
 import { Chat, type ChatHandle } from "./components/Chat";
@@ -53,7 +54,9 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [{ route, issue, issueView }, go] = useReducer(nav, null, () => initialNav(hashId()));
   const [freshId, setFreshId] = useState(() => localStorage.getItem("fresh") ?? "");
   const openId = route ?? freshId;
-  const { list, listError, snap, link, errors, dismissError, send, deliver, usage, limits, found, search, fresh } = useBroker(openId, onUnauthorized);
+  const { list, listError, snap, link, errors, dismissError, deliver, usage, limits, found, search, fresh } = useBroker(openId, onUnauthorized);
+  /** Failures toast and roll back inside deliver. */
+  const act = (m: ClientMsg) => void deliver(m).catch(() => {});
   useEffect(() => setFreshId(fresh), [fresh]);
   /** Search hit to scroll to once that conversation's history is in; n: a repeat click scrolls again. */
   const [jump, setJump] = useState<{ id: string; at: number; n: number } | null>(null);
@@ -148,7 +151,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
         return;
       }
       case "archive":
-        if (conv) send({ type: "archive", id: conv.id, archived: !conv.archived });
+        if (conv) act({ type: "archive", id: conv.id, archived: !conv.archived });
         return;
       case "rename":
         return chat.current?.rename();
@@ -160,7 +163,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
         // always consumed (Firefox would open its History menu), also when there's nothing to stop
         if (conv?.status !== "running") return;
         if (chat.current) return chat.current.stop();
-        return send({ type: "abort", id: openId });
+        return act({ type: "abort", id: openId });
       case "sidebar":
         return setSidebar((x) => !x);
       case "focus":
@@ -207,7 +210,7 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
             openId={openId}
             onOpen={open}
             onNew={openNew}
-            onArchive={(id, archived) => send({ type: "archive", id, archived })}
+            onArchive={(id, archived) => act({ type: "archive", id, archived })}
             onHelp={() => setHelp(true)}
             todos={todos}
             issueOpen={route ? null : issue}
@@ -222,7 +225,6 @@ function Shell({ onUnauthorized }: { onUnauthorized: () => void }) {
           id={openId}
           conv={conv}
           snap={snap}
-          send={send}
           deliver={deliver}
           usage={usage}
           limits={limits}

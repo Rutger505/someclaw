@@ -33,8 +33,7 @@ type Props = {
   id: string;
   conv: Conversation | undefined;
   snap: Snapshot | null;
-  send: (m: ClientMsg) => void;
-  /** Composer messages: rejects when the broker may not have it (the composer gets it back). */
+  /** Rejects when the broker refused it or never got it (composer messages: the composer gets it back). */
   deliver: (m: ClientMsg) => Promise<void>;
   onDraft: (empty: boolean) => void;
   onToggleSidebar: () => void;
@@ -66,7 +65,9 @@ type Pending = { key: string; name: string; image: boolean; local?: File; file?:
 const synced = (file: Attachment): Pending => ({ key: file.path, name: file.name, image: file.image, file });
 const uploaded = (fs: Pending[]) => fs.flatMap((f) => (f.file ? [f.file] : []));
 
-export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, send, deliver, onDraft: onDraftEmpty, onToggleSidebar, onSent, onNew, usage, limits, jump, onDropped, issue, onIssueRemove, issueView, onIssueView }, ref) {
+export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap, deliver, onDraft: onDraftEmpty, onToggleSidebar, onSent, onNew, usage, limits, jump, onDropped, issue, onIssueRemove, issueView, onIssueView }, ref) {
+  /** Failures toast and roll back inside deliver. */
+  const act = (m: ClientMsg) => void deliver(m).catch(() => {});
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<Pending[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -246,7 +247,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   /** Puts held-back text back in the composer (cancel / edit), before what's typed there. */
   const restore = (texts: string[]) => setDraft((d) => [...texts, d].filter((x) => x.trim()).join("\n\n"));
   function stop() {
-    send({ type: "abort", id });
+    act({ type: "abort", id });
   }
   const [scheduling, setScheduling] = useState(false);
   /** Usage windows a message can be scheduled for: the next session (5 h) and weekly reset. Anthropic conversations only. */
@@ -300,7 +301,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             className="flex-1"
             onSubmit={(e) => {
               e.preventDefault();
-              if (renaming.trim()) send({ type: "rename", id, name: renaming });
+              if (renaming.trim()) act({ type: "rename", id, name: renaming });
               setRenaming(null);
               input.current?.focus();
             }}
@@ -343,10 +344,10 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             <CircleDot size={17} />
           </IconButton>
         )}
-        {!channel && (engineEditable ? <EngineSelector value={engine} onChange={(e) => send({ type: "engine", id, engine: e })} /> : <EngineBadge engine={engine} />)}
-        {!channel && !claude && <ModelSelector value={snap?.id === id ? snap.model : null} onChange={(ref) => send({ type: "model", id, ref })} />}
+        {!channel && (engineEditable ? <EngineSelector value={engine} onChange={(e) => act({ type: "engine", id, engine: e })} /> : <EngineBadge engine={engine} />)}
+        {!channel && !claude && <ModelSelector value={snap?.id === id ? snap.model : null} onChange={(ref) => act({ type: "model", id, ref })} />}
         {conv && (
-          <IconButton onClick={() => send({ type: "archive", id, archived: !conv.archived })} title={conv.archived ? "Unarchive (Ctrl+Shift+E)" : "Archive (Ctrl+Shift+E)"}>
+          <IconButton onClick={() => act({ type: "archive", id, archived: !conv.archived })} title={conv.archived ? "Unarchive (Ctrl+Shift+E)" : "Archive (Ctrl+Shift+E)"}>
             {conv.archived ? <ArchiveRestore size={17} /> : <Archive size={17} />}
           </IconButton>
         )}
@@ -376,11 +377,11 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 key={i}
                 item={item}
                 anchor={"at" in item ? item.at : undefined}
-                onAnswer={(request_id, answer) => send({ type: "answer", id, request_id, answer })}
+                onAnswer={(request_id, answer) => act({ type: "answer", id, request_id, answer })}
                 // Reset to here: own zeroclaw conversations (not channel threads, not claude), between turns, only with something below to delete.
                 reset={
                   !channel && !claude && !running && "at" in item && item.at !== undefined && i < items.length - 1
-                    ? { below: historyLen - item.at - 1, run: () => send({ type: "reset", id, keep: item.at! + 1, seen: historyLen }) }
+                    ? { below: historyLen - item.at - 1, run: () => act({ type: "reset", id, keep: item.at! + 1, seen: historyLen }) }
                     : undefined
                 }
               />
@@ -394,14 +395,14 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 outbox={conv.outbox}
                 running={running}
                 full={full || null}
-                onNow={() => send({ type: "flush", id })}
+                onNow={() => act({ type: "flush", id })}
                 onCancel={() => {
                   restore(conv.outbox?.items.map((q) => q.text) ?? []);
-                  conv.outbox?.items.forEach((q) => send({ type: "unqueue", id, item: q.id }));
+                  conv.outbox?.items.forEach((q) => act({ type: "unqueue", id, item: q.id }));
                 }}
                 onEdit={(q) => {
                   restore([q.text]);
-                  send({ type: "unqueue", id, item: q.id });
+                  act({ type: "unqueue", id, item: q.id });
                   input.current?.focus();
                 }}
               />
@@ -410,10 +411,10 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
               <ScheduledList
                 list={conv.scheduled}
                 usage={usage}
-                onNow={(s) => send({ type: "flush", id, item: s.id })}
+                onNow={(s) => act({ type: "flush", id, item: s.id })}
                 onEdit={(s) => {
                   restore([s.text]);
-                  send({ type: "unqueue", id, item: s.id });
+                  act({ type: "unqueue", id, item: s.id });
                   input.current?.focus();
                 }}
               />
@@ -649,7 +650,7 @@ function UserRow({ item, reset }: { item: Extract<Item, { kind: "user" }>; reset
   return (
     <div className="flex flex-col gap-5">
       {item.issue && <MessageIssue mark={item.issue} />}
-      <div className="group ml-auto flex max-w-[85%] flex-col items-end gap-1">
+      <div className={`group ml-auto flex max-w-[85%] flex-col items-end gap-1 ${item.pending ? "opacity-60" : ""}`}>
         {item.steer && !item.unprocessed && !item.nextTurn && (
           <span className="flex items-center gap-1 text-xs text-accent">
             <CornerDownRight size={12} /> steered

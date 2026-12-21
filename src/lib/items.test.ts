@@ -148,3 +148,7 @@ test("reply that never streamed still shows after narration", () => {
 test("blank text doesn't split a batch, a late result finds its call in an earlier one", () => {
   expect(shape(buildItems(snap({ turn: [call("a"), { type: "chunk", content: "\n\n" }, call("b"), { type: "chunk", content: "Next" }, call("c"), result("a")] })))).toEqual(["a=a,b=undefined", "Next", "c=undefined"]);
 });
+
+test("optimistic user event renders as a pending bubble", () => {
+  expect(buildItems(snap({ turn: [{ type: "user", content: "hi", pending: true }] }))).toMatchObject([{ kind: "user", text: "hi", pending: true }]);
+});

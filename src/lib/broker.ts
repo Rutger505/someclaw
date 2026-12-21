@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ClientMsg, Delivered, Engine, Conversation, GatewayEvent, ServerMsg, ToolLog, HistoryMessage, TurnModel, Usage, Limits, SearchResult } from "../../shared/protocol";
 import { WS_UNAUTHORIZED } from "../../shared/protocol";
 import { getToken } from "./gateway";
@@ -9,6 +9,8 @@ import { cacheGet, cachePut } from "./cache";
 import { onAway } from "./away";
 import { useExpiry } from "./autodismiss";
 import { disconnectDrafts, remoteDraft, setDrafts } from "./drafts";
+import { expired, GIVE_UP_MS, GRACE_MS, nextExpiry, onLost, resendMsg, type Action } from "./actions";
+import { addPatch, applyList, applySnap, failure, patchFor, unreflected, type Patch } from "./optimistic";
 
 /** stale: from the page-load cache (src/lib/cache.ts), the broker's fresh one hasn't arrived yet. */
 export type Snapshot = { stale?: true } & { id: string; history: HistoryMessage[]; tools: ToolLog[]; turns: TurnModel[]; turn: GatewayEvent[]; historyError: string | null; model: string | null;
@@ -16,6 +18,16 @@ export type Snapshot = { stale?: true } & { id: string; history: HistoryMessage[
   engine?: Engine };
 export type Link = "connecting" | "open" | "closed";
 export type Search = { q: string; results: SearchResult[]; error: string | null; loading: boolean };
+
+export type DeliverOptions = {
+  /** No error toast (the caller shows its own, or drafts: still unsynced, sent again on reconnect). */
+  quiet?: boolean;
+  /** The broker has it. */
+  onAck?: () => void;
+};
+export type Deliver = (m: ClientMsg & Delivered, opts?: DeliverOptions) => Promise<void>;
+
+type InFlight = Action & DeliverOptions & { m: ClientMsg & Delivered; resolve: () => void; reject: (e: Error) => void; sentAt: number; ackMs?: number; timer?: Timer };
 
 /** Toast in the corner. link: the broker socket is down (stays until it reconnects); the rest auto-dismisses. */
 export type BrokerError = { id: number; message: string; link?: true };
@@ -45,37 +57,101 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
   const openRef = useRef(openId);
   openRef.current = openId;
 
-  const send = useCallback((m: ClientMsg) => {
-    if (ws.current?.readyState !== WebSocket.OPEN) return pushError(`not connected (${m.type} dropped)`);
-    ws.current.send(JSON.stringify(m));
-  }, [pushError]);
+  // Optimistic overlay (lib/optimistic.ts): list + snap stay exactly what the broker pushed (and what's cached), the
+  // hook returns them with the patches of unanswered/unreflected actions applied.
+  const [patches, setPatches] = useState<ReadonlyMap<string, Patch>>(() => new Map());
+  const base = useRef({ list, snap });
+  base.current = { list, snap };
+  const dropPatch = (nonce: string) =>
+    setPatches((p) => {
+      if (!p.has(nonce)) return p;
+      const next = new Map(p);
+      next.delete(nonce);
+      return next;
+    });
 
-  // Composer messages until the broker answers done/rejected. A phone that slept or switched networks can keep a dead
-  // socket that still reads OPEN: no ack in ACK_MS drops it, which rejects everything unacked (and reconnects).
-  // Acked but lost before done/rejected: resolved, the broker has it (giving it back could send it twice).
+  // Every mutating message until the broker answers done/rejected (lib/actions.ts). A phone that slept or switched
+  // networks can keep a dead socket that still reads OPEN: no ack in ACK_MS drops it (and reconnects). A lost socket
+  // keeps the unanswered ones and resends them with the same nonce on the next open: the broker answers a nonce it
+  // has seen with its original outcome. GIVE_UP_MS without an answer: unacked ones fail, acked ones resolve (the
+  // broker has them). Drafts keep their own dirty state instead (lib/drafts.ts).
   const drop = useRef<(sock: WebSocket, why: string) => void>(() => {});
-  const unacked = useRef(new Map<string, { acked: boolean; onAck?: () => void; resolve: () => void; reject: (e: Error) => void }>());
-  const lose = (why: string) => {
-    for (const p of unacked.current.values()) p.acked ? p.resolve() : p.reject(new Error(why));
-    unacked.current.clear();
+  const actions = useRef(new Map<string, InFlight>());
+  const giveUpTimer = useRef<Timer>(undefined);
+  const settle = (nonce: string, error: string | null) => {
+    const a = actions.current.get(nonce);
+    if (!a) return;
+    actions.current.delete(nonce);
+    clearTimeout(a.timer);
+    const ms = Math.round(performance.now() - a.sentAt);
+    const acked = a.ackMs === undefined ? "" : `, ack ${a.ackMs} ms`;
+    if (error === null) {
+      console.debug(`action ${a.m.type} ${nonce}: done in ${ms} ms${acked}`);
+      // Kept until a push reflects it (the list push is debounced), at most GRACE_MS: no flicker back in between.
+      setTimeout(() => dropPatch(nonce), GRACE_MS);
+      return a.resolve();
+    }
+    console.warn(`action ${a.m.type} ${nonce}: failed after ${ms} ms${acked} (${error}), rolled back`);
+    dropPatch(nonce);
+    if (!a.quiet) pushError(failure(a.m.type, error));
+    a.reject(new Error(error));
   };
-  /** Sends a composer message; resolves once the broker handled it, rejects (error shown) when it may not have it or
-   * refused it. quiet: no error shown (drafts: still unsynced, sent again on reconnect). onAck: the broker has it. */
-  const deliver = useCallback((m: ClientMsg & Delivered, quiet = false, onAck?: () => void): Promise<void> => {
+  const armGiveUp = () => {
+    clearTimeout(giveUpTimer.current);
+    const ms = nextExpiry(actions.current, Date.now());
+    if (ms === null) return;
+    giveUpTimer.current = setTimeout(() => {
+      const { resolve, reject } = expired(actions.current, Date.now());
+      for (const n of resolve) {
+        console.warn(`action ${actions.current.get(n)?.m.type} ${n}: no answer ${GIVE_UP_MS / 1000} s after the socket dropped, acked so the broker has it: resolved`);
+        settle(n, null);
+      }
+      for (const n of reject) settle(n, `no answer ${GIVE_UP_MS / 1000} s after the socket dropped`);
+      armGiveUp();
+    }, ms);
+  };
+  const transmit = (nonce: string, a: InFlight) => {
     const sock = ws.current;
-    const fail = (why: string) => {
-      if (!quiet) pushError(`${m.type} not sent (${why}): put back in the composer`);
-      return Promise.reject(new Error(why));
-    };
-    if (sock?.readyState !== WebSocket.OPEN) return fail("not connected");
+    if (sock?.readyState !== WebSocket.OPEN) return false;
+    clearTimeout(a.timer);
+    if (!a.acked) a.timer = setTimeout(() => actions.current.get(nonce)?.acked === false && drop.current(sock, `no ack in ${ACK_MS / 1000} s (${a.m.type})`), ACK_MS);
+    sock.send(JSON.stringify(resendMsg(a.m, nonce, a.acked)));
+    return true;
+  };
+  const lose = (why: string) => {
+    const { resolve, reject, kept } = onLost(actions.current, Date.now());
+    resolve.forEach((n) => settle(n, null));
+    reject.forEach((n) => settle(n, why));
+    for (const n of kept) clearTimeout(actions.current.get(n)?.timer);
+    if (kept.length) console.warn(`broker: ${kept.length} unanswered action(s) kept to resend after the reconnect (${why})`);
+    armGiveUp();
+  };
+  const resend = () => {
+    for (const [n, a] of actions.current) {
+      console.warn(`action ${a.m.type} ${n}: resent after reconnect (${a.acked ? "acked before" : "not acked"})`);
+      transmit(n, a);
+    }
+  };
+  /** Sends a mutating message; resolves once the broker handled it, rejects (error shown unless quiet) when it
+   * refused it or never answered. Its optimistic patch (if any) shows in the same render as the call. */
+  const deliver = useCallback<Deliver>((m, opts = {}) => {
+    const retry = m.type !== "draft";
+    if (!retry && ws.current?.readyState !== WebSocket.OPEN) {
+      if (!opts.quiet) pushError(failure(m.type, "not connected"));
+      return Promise.reject(new Error("not connected"));
+    }
     const nonce = crypto.randomUUID();
-    const acked = new Promise<void>((resolve, reject) => unacked.current.set(nonce, { acked: false, onAck, resolve, reject }));
-    const timer = setTimeout(() => unacked.current.get(nonce)?.acked === false && drop.current(sock, `no ack in ${ACK_MS / 1000} s (${m.type})`), ACK_MS);
-    sock.send(JSON.stringify({ ...m, nonce }));
-    return acked.then(
-      () => clearTimeout(timer),
-      (e: Error) => (clearTimeout(timer), fail(e.message)),
-    );
+    const patch = patchFor(m, base.current.list, base.current.snap);
+    if (patch) setPatches((p) => addPatch(p, nonce, patch));
+    return new Promise<void>((resolve, reject) => {
+      const a: InFlight = { ...opts, m, resolve, reject, acked: false, retry, lostAt: null, sentAt: performance.now() };
+      actions.current.set(nonce, a);
+      if (m.type !== "draft") console.debug(`action ${m.type} ${nonce}: sent${patch ? ` (optimistic ${patch.kind})` : ""}`);
+      if (transmit(nonce, a)) return;
+      console.warn(`action ${m.type} ${nonce}: not connected, sent on reconnect`);
+      a.lostAt = Date.now();
+      armGiveUp();
+    });
   }, [pushError]);
 
   // The socket's lifecycle; timings in lib/reconnect.ts. A lost socket reconnects right away, then a few fast retries,
@@ -122,6 +198,7 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
         // Reconnected (e.g. someclaw deploy restart): the close errors are resolved.
         setErrors((x) => x.filter((e) => !e.link));
         sock.send(JSON.stringify({ type: "subscribe", id: openRef.current || null } satisfies ClientMsg));
+        resend();
       };
       sock.onclose = (e) => lost(sock, opened, closeReason(e.code, e.reason), e.code);
       sock.onmessage = (e) => {
@@ -134,7 +211,7 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
     const socks = new WeakMap<WebSocket, () => boolean>();
 
     /** Drops a socket that's silent or superseded now: a dead one's close handshake can hang for minutes. Its late
-     * messages (an ack included) are ignored: what was rejected stays rejected. */
+     * messages (an ack included) are ignored: unanswered actions go out again on the next socket. */
     const dropSock = (sock: WebSocket, why: string, now = false) => {
       if (ws.current !== sock) return;
       sock.onopen = sock.onmessage = sock.onclose = null;
@@ -246,7 +323,7 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
           break;
         case "drafts":
           setFresh(m.fresh);
-          setDrafts(m.drafts, (id, draft) => deliver({ type: "draft", id, draft }, true));
+          setDrafts(m.drafts, (id, draft) => deliver({ type: "draft", id, draft }, { quiet: true }));
           break;
         case "draft":
           remoteDraft(m.id, m.draft);
@@ -262,20 +339,21 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
           if (m.seq === seq.current) setFound({ q: m.q, results: m.results, error: m.error, loading: false });
           break;
         case "ack": {
-          const p = unacked.current.get(m.nonce);
-          if (p && !p.acked) {
-            p.acked = true;
-            p.onAck?.();
-          }
+          const a = actions.current.get(m.nonce);
+          if (!a) break;
+          a.lostAt = null;
+          if (a.acked) break;
+          a.acked = true;
+          a.ackMs = Math.round(performance.now() - a.sentAt);
+          clearTimeout(a.timer);
+          a.onAck?.();
           break;
         }
         case "done":
-          unacked.current.get(m.nonce)?.resolve();
-          unacked.current.delete(m.nonce);
+          settle(m.nonce, null);
           break;
         case "rejected":
-          unacked.current.get(m.nonce)?.reject(new Error(m.message));
-          unacked.current.delete(m.nonce);
+          settle(m.nonce, m.message);
           break;
         case "error":
           pushError(m.message);
@@ -315,6 +393,7 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
       clearTimeout(retry);
       clearTimeout(connectTimer);
       clearInterval(pinging);
+      clearTimeout(giveUpTimer.current);
       alive();
       off();
       document.removeEventListener("visibilitychange", visibility);
@@ -370,5 +449,13 @@ export function useBroker(openId: string, onUnauthorized: () => void) {
     expiry.cancel(id);
     setErrors((x) => x.filter((e) => e.id !== id));
   };
-  return { list, listError, snap, link, errors, dismissError, send, deliver, usage, limits, found, search, fresh };
+  const live = useMemo(() => unreflected(patches, list, snap), [patches, list, snap]);
+  useEffect(() => {
+    const shown = new Set(live);
+    const done = new Set([...patches.values()].filter((q) => !shown.has(q)));
+    if (done.size) setPatches((p) => new Map([...p].filter(([, q]) => !done.has(q))));
+  }, [live]);
+  const shownList = useMemo(() => applyList(list, live), [list, live]);
+  const shownSnap = useMemo(() => applySnap(snap, live), [snap, live]);
+  return { list: shownList, listError, snap: shownSnap, link, errors, dismissError, deliver, usage, limits, found, search, fresh };
 }

@@ -11,7 +11,9 @@ export type Item =
   /** at: index in the persisted history (reset to here); absent for the running turn. */
   /** nextTurn: steer ZeroClaw took as the next turn (past the running one's last step), or the prompt of that turn.
    * unprocessed: steer an older broker found the turn never took in (old tool logs only). */
-  | { kind: "user"; text: string; steer?: boolean; nextTurn?: boolean; unprocessed?: boolean; fork?: ForkRef; skills?: LoadedSkill[]; handoff?: Handoff; cronJob?: CronJob; issue?: IssueMark; at?: number; sent?: string }
+  | { kind: "user"; text: string; steer?: boolean; nextTurn?: boolean; unprocessed?: boolean; fork?: ForkRef; skills?: LoadedSkill[]; handoff?: Handoff; cronJob?: CronJob; issue?: IssueMark; at?: number; sent?: string;
+      /** Sent from this browser, not in the broker's state yet (optimistic overlay, lib/optimistic.ts). */
+      pending?: boolean }
   /** step: text before a tool call, not the turn's reply. turn: model, tokens, duration, when known (turns finished in someclaw since this was added). */
   | { kind: "agent"; text: string; live?: boolean; step?: boolean; at?: number; turn?: TurnModel; sent?: string }
   | { kind: "tools"; tools: Tool[]; live?: boolean }
@@ -40,7 +42,7 @@ function addEvent(items: Item[], e: GatewayEvent, live: boolean) {
       {
         const r = parseResume(String(e.content ?? ""));
         if (r.resume) items.push({ kind: "meta", text: RESUME_META });
-        if (r.text) items.push({ kind: "user", ...userParts(r.text), steer: !!e.steer, ...(e.next_turn ? { nextTurn: true } : {}), ...(e.unprocessed ? { unprocessed: true } : {}), fork: e.fork as ForkRef | undefined, skills: e.skills as LoadedSkill[] | undefined, sent: typeof e.time === "string" ? e.time : undefined });
+        if (r.text) items.push({ kind: "user", ...userParts(r.text), steer: !!e.steer, ...(e.next_turn ? { nextTurn: true } : {}), ...(e.unprocessed ? { unprocessed: true } : {}), ...(e.pending ? { pending: true } : {}), fork: e.fork as ForkRef | undefined, skills: e.skills as LoadedSkill[] | undefined, sent: typeof e.time === "string" ? e.time : undefined });
       }
       break;
     case "chunk":
