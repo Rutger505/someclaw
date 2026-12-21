@@ -1,8 +1,8 @@
 import type { Conversation } from "../../shared/protocol";
 import type { IssueRef, Todo, Todos } from "../../shared/todos";
 
-/** Something to see: running, failed, queued (outbox), scheduled or unread. Same check as the Row status icon (minus channel). */
-export const needsAttention = (c: Conversation) => c.status !== "idle" || c.unread || !!c.outbox || c.scheduled.length > 0;
+/** Something to see: running, queued (outbox), scheduled or unread (a failed turn counts until its thread is opened). */
+export const needsAttention = (c: Conversation) => c.status === "running" || c.unread || !!c.outbox || c.scheduled.length > 0;
 
 /** One issue line in the sidebar. `todo`: open issue from the todos list; null: not in it (closed, or the list isn't
  * loaded), shown only because conversations were started from it. `k`: Ctrl+Shift+k (listed issues 1-9). */

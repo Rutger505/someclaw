@@ -455,7 +455,7 @@ function Row({ c, n, open, onOpen, onArchive }: { c: Conversation; n: number | n
         {n}
       </span>
       <span className={`flex-1 truncate ${c.unread ? "font-medium text-fg" : ""}`}>{convTitle(c)}</span>
-      {(c.channel || c.engine === "claude" || needsAttention(c)) && (
+      {(c.channel || c.engine === "claude" || c.status === "error" || needsAttention(c)) && (
         <span className="flex shrink-0 items-center gap-1.5 group-hover:hidden">
           {c.channel && <MessageCircle size={14} className="text-muted" />}
           {c.engine === "claude" && <SquareTerminal size={13} className="text-faint" aria-label="Claude Code" />}
