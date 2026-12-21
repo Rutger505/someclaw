@@ -12,7 +12,8 @@ test("groups: archived with activity surface on top and are numbered first, idle
   const list = [
     conv("a", { archived: false }),
     conv("busy", { status: "running" }),
-    conv("err", { status: "error" }),
+    conv("err", { status: "error", unread: true }),
+    conv("err-read", { status: "error" }),
     conv("queued", { outbox: {} as Conversation["outbox"] }),
     conv("sched", { scheduled: [{}] as Conversation["scheduled"] }),
     conv("unread", { unread: true, channel: "whatsapp.default" }),
@@ -21,7 +22,7 @@ test("groups: archived with activity surface on top and are numbered first, idle
   const g = groups(list);
   expect(g.active.map((c) => c.id)).toEqual(["a"]);
   expect(g.surfaced.map((c) => c.id)).toEqual(["busy", "err", "queued", "sched", "unread"]);
-  expect(g.archived.map((c) => c.id)).toEqual(["quiet"]);
+  expect(g.archived.map((c) => c.id)).toEqual(["err-read", "quiet"]);
   expect(g.numbered.map((c) => c.id)).toEqual(["busy", "err", "queued", "sched", "unread", "a"]);
   expect(groups(null)).toEqual({ active: [], issues: [], threads: [], surfaced: [], archived: [], numbered: [] });
 });

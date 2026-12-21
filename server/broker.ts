@@ -61,6 +61,8 @@ type Conv = {
   id: string;
   status: ConvStatus;
   error: string | null;
+  /** The failed turn's error was seen (thread open when it failed, or opened since); unseen ones count as unread. */
+  errorSeen?: boolean;
   /** Events of the running turn (chunks merged), replayed to browsers that open it mid-turn. */
   turn: GatewayEvent[];
   /** tool_call/tool_result of the running turn, persisted on finish (gateway history has no tools). */
@@ -198,7 +200,7 @@ function toConversation(id: string, s: GatewaySession | undefined): Conversation
     preview: state.previews[id] ?? null,
     issue: state.issues[id] ?? null,
     archived: id in state.archived,
-    unread: !!s && status !== "running" && s.last_activity > (state.seen[id] ?? "") && !viewed(id),
+    unread: !viewed(id) && ((!!s && status !== "running" && s.last_activity > (state.seen[id] ?? "")) || (status === "error" && !c?.errorSeen)),
     titleError: c?.titleError ?? null,
     titleRuns: state.titleRuns[id] ?? [],
     parked: (c?.status === "running" && c.parked) || null,
@@ -271,6 +273,8 @@ function questionClosed(id: string, requestId: string): string {
 }
 
 function markSeen(id: string) {
+  const c = convs.get(id);
+  if (c) c.errorSeen = true;
   const s = session(id) ?? (claudeStore.has(id) ? { last_activity: claudeStore.get(id)!.last_activity } : undefined);
   if (s && state.seen[id] !== s.last_activity) {
     state.seen[id] = s.last_activity;
@@ -743,6 +747,7 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   c.finishing = false;
   c.endedAt = Date.now();
   c.error = error;
+  c.errorSeen = status !== "error" || viewed(c.id);
   c.turn = [];
   save();
   // failed turn: its error stays shown, the queued turn shows once it starts
