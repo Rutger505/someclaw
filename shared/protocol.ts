@@ -200,10 +200,11 @@ export const CLAUDE_PROVIDER = "claude-code";
 /** A configured provider profile (providers.models.<family>.<alias>). ref = "<family>.<alias>". */
 export type ModelOption = { ref: string; family: string; alias: string; model: string };
 
-/** Composer messages carry a nonce: the broker acks it on receipt (liveness), then answers done or rejected once
- * handled. The browser puts the text back in the composer when the socket drops (or stays silent) before the ack, or
- * when the broker rejects it. */
-export type Delivered = { nonce?: string };
+/** Mutating messages carry a nonce: the broker acks it on receipt (liveness), then answers done or rejected once
+ * handled. A nonce it saw before (server/nonces.ts) gets the original outcome again instead of running twice, so the
+ * browser resends unanswered ones after a reconnect. replay: acked before the socket dropped; a broker that doesn't
+ * know the nonce anymore (restarted) answers done without running it. */
+export type Delivered = { nonce?: string; replay?: true };
 
 /** Composer content, kept on the server so every device shows it (attachments only once uploaded). */
 export type Draft = { text: string; files: Attachment[] };
@@ -218,29 +219,29 @@ export type ClientMsg =
    * hold always its own outbox item (never joined). */
   | ({ type: "enqueue"; id: string; text: string } & Delivered)
   /** Answer the running turn's ask_user question (gateway ask_user frame, zeroclaw-patches 0003). */
-  | { type: "answer"; id: string; request_id: string; answer: string }
+  | ({ type: "answer"; id: string; request_id: string; answer: string } & Delivered)
   /** item: send that scheduled outbox item when the session is free instead of at its time. No item: resume the
    * outbox ZeroClaw paused after a failed/stopped turn. */
-  | { type: "flush"; id: string; item?: string }
+  | ({ type: "flush"; id: string; item?: string } & Delivered)
   /** Send `text` at the next reset of usage window `window` (five_hour, seven_day), even with usage left. */
   | ({ type: "schedule"; id: string; text: string; window: string } & Delivered)
   /** Drop outbox item `item` (the UI puts it back in the composer). */
-  | { type: "unqueue"; id: string; item: string }
+  | ({ type: "unqueue"; id: string; item: string } & Delivered)
   /** Full-text search in user messages and rocky's replies (not tool calls). seq: echoed back, newest wins. */
   | { type: "search"; q: string; seq: number }
   /** Running (also parked on a 429): stops the turn; ZeroClaw pauses the outbox. */
-  | { type: "abort"; id: string }
-  | { type: "archive"; id: string; archived: boolean }
-  | { type: "rename"; id: string; name: string }
+  | ({ type: "abort"; id: string } & Delivered)
+  | ({ type: "archive"; id: string; archived: boolean } & Delivered)
+  | ({ type: "rename"; id: string; name: string } & Delivered)
   /** Model for this conversation's next turns; null = rocky's default. */
-  | { type: "model"; id: string; ref: string | null }
+  | ({ type: "model"; id: string; ref: string | null } & Delivered)
   /** Engine for a conversation without messages (the new-conversation slot): also the default for new ones. Refused
    * (error) once it has messages or a turn runs, and for channel conversations. */
-  | { type: "engine"; id: string; engine: Engine }
+  | ({ type: "engine"; id: string; engine: Engine } & Delivered)
   /** Composer content of conversation `id` changed (empty = gone). Acked: the browser keeps it dirty until then. */
   | ({ type: "draft"; id: string; draft: Draft } & Delivered)
   /** Reset to here: keep history[0..keep), delete everything after. `seen`: history length the browser showed. */
-  | { type: "reset"; id: string; keep: number; seen: number }
+  | ({ type: "reset"; id: string; keep: number; seen: number } & Delivered)
   /** Reload the gateway (POST /admin/reload); the server waits for its /health (60 s) itself. done = healthy again,
    * rejected = the real error. Progress also goes to every browser as `config.reload`. */
   | ({ type: "reload" } & Delivered)

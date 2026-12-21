@@ -20,6 +20,7 @@ import { search } from "./search";
 import { cachedTodos, ghCommandRan, onTodos, setWatchers, warmTodos } from "./todos";
 import { configStatus, defaultModel, modelConfig, onConfig, onModels, refreshModels, reload, setConfigWatchers } from "./config";
 import { openAsk, Questions, questionEvent } from "./questions";
+import { Nonces, type Outcome } from "./nonces";
 import { joinMessages, previewText } from "../shared/attachments";
 import { issueSummary, messageIssue } from "../shared/todos";
 import { keepSubagentEvent } from "../shared/subagent";
@@ -2561,7 +2562,10 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
         await api(ws.data.token, `/api/sessions/${encodeURIComponent(m.id)}`, { method: "PUT", body: JSON.stringify({ name: m.name.trim() }) });
         state.titled[m.id] = true;
         save();
-        await refresh();
+        const s = session(m.id);
+        if (s) s.name = m.name.trim();
+        broadcastList();
+        void refresh();
       } catch (e) {
         fail(`rename: ${msg(e)}`);
       }
@@ -2623,6 +2627,8 @@ function watchersChanged() {
 /** ws upgrade data for a rejected token: open() tells the browser and closes with WS_UNAUTHORIZED. */
 export const rejected = (ua: string): Client => ({ token: "", sub: null, ua, unauthorized: true });
 
+const nonces = new Nonces();
+
 export const websocket: WebSocketHandler<Client> = {
   open(ws: ServerWebSocket<Client>) {
     if (ws.data.unauthorized) {
@@ -2661,10 +2667,28 @@ export const websocket: WebSocketHandler<Client> = {
     const nonce = "nonce" in m ? m.nonce : undefined;
     if (!nonce) return void handle(ws, m).catch((e) => send(ws, { type: "error", message: `${m.type}: ${msg(e)}` }));
     send(ws, { type: "ack", nonce });
+    const answer = (o: Outcome) => send(ws, o.ok ? { type: "done", nonce } : { type: "rejected", nonce, message: o.message });
+    if (m.type === "ping") return void answer({ ok: true });
+    const known = nonces.seen(nonce);
+    if (known) {
+      console.warn(`broker: replayed nonce ${nonce} (${m.type})`);
+      return void known.then(answer);
+    }
+    if ("replay" in m && m.replay) {
+      console.warn(`broker: replayed nonce ${nonce} (${m.type}) unknown (restarted since?): answered done, not run again`);
+      return void answer({ ok: true });
+    }
+    nonces.start(nonce);
+    const t = performance.now();
     let rejected: string | null = null;
     handle(ws, m, (message) => void (rejected ??= message))
       .catch((e) => void (rejected ??= `${m.type}: ${msg(e)}`))
-      .finally(() => send(ws, rejected ? { type: "rejected", nonce, message: rejected } : { type: "done", nonce }));
+      .finally(() => {
+        const o: Outcome = rejected ? { ok: false, message: rejected } : { ok: true };
+        nonces.settle(nonce, o);
+        console.debug(`broker: ${m.type} ${nonce} ${o.ok ? "done" : "rejected"} in ${Math.round(performance.now() - t)} ms`);
+        answer(o);
+      });
   },
   close(ws: ServerWebSocket<Client>) {
     if (!clients.delete(ws)) return;
