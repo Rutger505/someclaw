@@ -1,11 +1,10 @@
-// Messages pushed into a running claude turn, until the CLI takes them in. Steers (no priority) are folded into the
-// running turn; Ctrl+Enter ones (priority later) run as a turn of their own after it, all still queued at a result as
-// one turn (the CLI drains its whole queue into the next turn). Each push carries a uuid; a turn's assistant messages
-// list consumed uuids (user_message_uuids), but live the fold of a steer into a typed-prompt turn was never stamped,
-// and queued_turn_count was 0 with a queued turn following: neither is relied on. A steer that missed the turn starts
-// one by itself, which the broker follows as an unannounced turn. Pure.
+// Steers pushed into a running claude turn, until the CLI takes them in (folded into the running turn). Each push
+// carries a uuid; a turn's assistant messages list consumed uuids (user_message_uuids), but live the fold of a steer
+// into a typed-prompt turn was never stamped: not relied on, whatever is left at the result counts as folded. A steer
+// that missed the turn starts one by itself, which the broker follows as an unannounced turn. Messages queued as their
+// own turn (Ctrl+Enter, handoffs) don't come here: they wait in someclaw's outbox (server/localoutbox.ts). Pure.
 
-export type Queued = { uuid: string; text: string; kind: "steer" | "later" };
+export type Queued = { uuid: string; text: string };
 
 export class Pending {
   private items: Queued[] = [];
@@ -20,12 +19,12 @@ export class Pending {
     this.items.push(q);
   }
 
-  /** A turn starts with these messages (prompt, or the queue drained at the last result). */
+  /** A turn starts with these messages (prompt, resume note). */
   started(uuids: string[]) {
     this.own = new Set(uuids);
   }
 
-  /** user_message_uuids of a main assistant message: queued messages it reports taken into the running turn (removed). */
+  /** user_message_uuids of a main assistant message: steers it reports taken into the running turn (removed). */
   consumed(uuids: string[]): Queued[] {
     const set = new Set(uuids.filter((u) => !this.own.has(u)));
     const folded = this.items.filter((q) => set.has(q.uuid));
@@ -33,20 +32,16 @@ export class Pending {
     return folded;
   }
 
-  /** At a result: steers were folded into the turn, later ones start the next turn. */
-  settle(): { folded: Queued[]; next: Queued[] } {
-    const folded = this.items.filter((q) => q.kind === "steer");
-    const next = this.items.filter((q) => q.kind === "later");
-    this.items = [];
-    this.started(next.map((q) => q.uuid));
-    return { folded, next };
-  }
-
-  /** The query closed (or died): nothing queued survives. */
-  clear(): Queued[] {
-    const all = this.items;
+  /** At a result: every steer left was folded into the turn. */
+  settle(): Queued[] {
+    const folded = this.items;
     this.items = [];
     this.own.clear();
-    return all;
+    return folded;
+  }
+
+  /** The query closed (or died): nothing pushed survives. */
+  clear(): Queued[] {
+    return this.settle();
   }
 }

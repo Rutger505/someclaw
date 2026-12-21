@@ -3,7 +3,7 @@ import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, u
 import { previewText, splitAttachments, withAttachments, type Attachment } from "../../shared/attachments";
 import { channelCommand, webCommand } from "../../shared/commands";
 import { CLAUDE_PROVIDER, type ClientMsg, type Conversation, type Limits, type Outbox, type Parked, type Scheduled, type TitleRun, type TurnModel, type Usage } from "../../shared/protocol";
-import { anthropic, holdFor } from "../../shared/limits";
+import { anthropic, engineHold } from "../../shared/limits";
 import { countdown, stamp, until, when } from "../lib/time";
 import type { Snapshot } from "../lib/broker";
 import { uploadFile } from "../lib/gateway";
@@ -88,9 +88,10 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const historyLen = snap?.id === id ? snap.history.length : 0;
   /** Channel thread (WhatsApp): messages go into it, replies stay here (zeroclaw-patches 0016). */
   const channel = conv?.channel ?? null;
-  /** claude: runs on Claude Code inside someclaw: no outbox, schedule, holds, reset or model pick (the server refuses them). */
+  /** claude: runs on Claude Code inside someclaw: someclaw's own outbox (sent by someclaw), no reset or model pick (the server refuses them). */
   const { engine, editable: engineEditable } = engineState(channel, snap?.id === id ? snap : null, conv);
   const claude = engine === "claude";
+  const sender = claude ? "someclaw" : "ZeroClaw";
   const scrollLog = useKeyScroll(log, stick);
   const issuePanel = useRef<ScrollHandle>(null);
 
@@ -234,7 +235,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   // This conversation's provider is limited (Anthropic window for anthropic.*, ZeroClaw 429 per provider): the broker
   // holds new messages until the reset. Not memoized: a reset passing (before the next poll) counts on the next render.
   const provider = useProvider(channel ? null : snap?.id === id ? snap.model : null);
-  const hold = claude ? null : holdFor(provider, usage?.windows ?? [], limits?.providers ?? []);
+  const hold = engineHold(engine, provider, usage?.windows ?? [], limits?.providers ?? []);
   const full = hold && { label: hold.source === "usage" ? (hold.label ?? hold.window ?? "usage") : `${hold.provider} rate`, at: hold.at };
   // slash commands: ZeroClaw (channel threads) or someclaw (gateway ones) handles them, no LLM call, never queued
   const plain = !files.length && !issue;
@@ -252,7 +253,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
   const [scheduling, setScheduling] = useState(false);
   /** Usage windows a message can be scheduled for: the next session (5 h) and weekly reset. Anthropic conversations only. */
   const resets = (usage?.windows ?? []).filter((w) => w.key === "five_hour" || w.key === "seven_day");
-  const schedulable = !claude && anthropic(provider);
+  const schedulable = claude || anthropic(provider);
 
   /** Idle: starts a turn (or queues it while a usage window is full, joined into the last held message). While rocky
    * works: steers it. `after`: its own turn, after this turn / after the reset. window: at that usage window's next reset. */
@@ -390,9 +391,10 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
             {parked && <ParkedCard parked={parked} onCancel={stop} />}
             {running && !parked && !asking && items.at(-1)?.kind !== "agent" && <Thinking />}
             {conv?.error && !running && <Banner label="Turn failed" text={conv.error} />}
-            {conv?.outbox && !claude && (
+            {conv?.outbox && (
               <OutboxList
                 outbox={conv.outbox}
+                sender={sender}
                 running={running}
                 full={full || null}
                 onNow={() => act({ type: "flush", id })}
@@ -407,7 +409,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                 }}
               />
             )}
-            {!!conv?.scheduled.length && !claude && (
+            {!!conv?.scheduled.length && (
               <ScheduledList
                 list={conv.scheduled}
                 usage={usage}
@@ -553,7 +555,7 @@ export const Chat = forwardRef<ChatHandle, Props>(function Chat({ id, conv, snap
                   <button
                     type="button"
                     onClick={stop}
-                    title={conv?.outbox ? "Stop (Alt+S): ZeroClaw pauses the messages after this turn" : "Stop (Alt+S)"}
+                    title={conv?.outbox ? `Stop (Alt+S): ${sender} pauses the messages after this turn` : "Stop (Alt+S)"}
                     className="grid size-8 place-items-center rounded-full bg-elevated text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-err/15 hover:text-err hover:ring-err/40"
                   >
                     <Square size={12} fill="currentColor" />
@@ -1069,10 +1071,10 @@ function HeldBubble({ label, text, tone, onEdit, now }: { label: React.ReactNode
   );
 }
 
-/** ZeroClaw's outbox items without a time: it sends them one turn each once the conversation is free (and its provider
- * isn't rate limited). held: paused after a failed/stopped turn, Resume sends on. full: the provider's current hold:
+/** Outbox items without a time (ZeroClaw's, or someclaw's for claude threads = sender): sent one turn each once the
+ * conversation is free (and its provider isn't rate limited). held: paused after a failed/stopped turn, Resume sends on. full: the provider's current hold:
  * idle, they wait for its reset (labeled held, never "next": there's no turn they'd follow). */
-function OutboxList({ outbox, running, full, onNow, onCancel, onEdit }: { outbox: Outbox; running: boolean; full: { label: string; at: string } | null; onNow: () => void; onCancel: () => void; onEdit: (item: Outbox["items"][number]) => void }) {
+function OutboxList({ outbox, sender, running, full, onNow, onCancel, onEdit }: { outbox: Outbox; sender: string; running: boolean; full: { label: string; at: string } | null; onNow: () => void; onCancel: () => void; onEdit: (item: Outbox["items"][number]) => void }) {
   const n = outbox.items.length;
   const wait = outboxWait(outbox, running, full);
   return (
@@ -1103,7 +1105,7 @@ function OutboxList({ outbox, running, full, onNow, onCancel, onEdit }: { outbox
             <p className="font-medium text-fg">Paused: {n === 0 ? "new messages wait" : n === 1 ? "this message waits" : `these ${n} wait`} (last turn failed or was stopped)</p>
             <p className="font-mono text-xs break-words text-err/90">{outbox.held}</p>
           </div>
-          <button onClick={onNow} title="Resume: ZeroClaw sends the next one" className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-elevated hover:text-fg">
+          <button onClick={onNow} title={`Resume: ${sender} sends the next one`} className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-fg-2 ring-1 ring-line-strong transition-colors hover:bg-elevated hover:text-fg">
             <Send size={13} /> Resume
           </button>
           {n > 0 && (
@@ -1114,16 +1116,16 @@ function OutboxList({ outbox, running, full, onNow, onCancel, onEdit }: { outbox
         </div>
       ) : wait.kind === "turn" ? null : wait.kind === "limit" ? (
         <p className="ml-auto text-xs text-faint">
-          {wait.label} limit full: ZeroClaw sends {n === 1 ? "it" : "them"} once it resets, {when(wait.at)} ({until(wait.at)})
+          {wait.label} limit full: {sender} sends {n === 1 ? "it" : "them"} once it resets, {when(wait.at)} ({until(wait.at)})
         </p>
       ) : (
-        <p className="ml-auto text-xs text-faint">ZeroClaw sends {n === 1 ? "it" : "them"} when free (and the provider isn't rate limited)</p>
+        <p className="ml-auto text-xs text-faint">{sender} sends {n === 1 ? "it" : "them"} when free (and the provider isn't rate limited)</p>
       )}
     </div>
   );
 }
 
-/** ZeroClaw's outbox items with a time: scheduled for a usage window's reset, or typed while that window was full.
+/** Outbox items with a time: scheduled for a usage window's reset, or typed while that window was full.
  * Now: send when free (a full window: only on extra usage). */
 function ScheduledList({ list, usage, onNow, onEdit }: { list: Scheduled[]; usage: Usage | null; onNow: (s: Scheduled) => void; onEdit: (s: Scheduled) => void }) {
   const extra = usage?.extra;

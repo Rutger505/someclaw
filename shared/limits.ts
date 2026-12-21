@@ -1,4 +1,4 @@
-import type { GatewayEvent, Parked, ProviderLimit, UsageWindow } from "./protocol";
+import type { Engine, GatewayEvent, Parked, ProviderLimit, UsageWindow } from "./protocol";
 
 // Per-provider rate limits (zeroclaw-patches 0020). ZeroClaw parks a turn that hits a 429 and resumes it itself; limits
 // are per provider ref "<family>.<alias>". Anthropic plan windows (Claude Code's usage endpoint) only hold
@@ -24,6 +24,11 @@ export function holdFor(provider: string | null, windows: UsageWindow[], limits:
     for (const l of limits) if (l.provider === provider) later({ at: l.resume_at, source: "429", provider, ...(l.window && { window: l.window }) });
   return hold;
 }
+
+/** Claude-engine threads run on the Claude Code login (the plan the usage windows measure); ZeroClaw's 429s are per
+ * gateway provider and never apply to them. */
+export const engineHold = (engine: Engine, provider: string | null, windows: UsageWindow[], limits: ProviderLimit[], now = Date.now()) =>
+  engine === "claude" ? holdFor(null, windows, [], now) : holdFor(provider, windows, limits, now);
 
 /** Usage windows (scheduled sends, extra usage) only mean something for Anthropic conversations; unknown counts as one. */
 export const anthropic = (provider: string | null) => provider === null || family(provider) === "anthropic";

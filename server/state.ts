@@ -1,6 +1,7 @@
 // someclaw's own state (the gateway has no archive/tool history). JSON files in SOMECLAW_STATE_DIR, written atomically.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { IssueRef } from "../shared/todos";
+import type { GwOutbox } from "./outbox";
 import type { Draft, Engine, ForkRef, LegacyOutbox, LegacyScheduled, Resume, TitleRun, ToolLog, TurnModel } from "../shared/protocol";
 
 export const DIR = process.env.SOMECLAW_STATE_DIR ?? `${process.env.HOME}/.local/state/someclaw`;
@@ -61,6 +62,8 @@ export type State = {
   defaultEngine: Engine;
   /** Claude-engine threads (not gateway sessions): list metadata. History in claude/<id>.json (server/claudestore.ts). */
   claude: Record<string, ClaudeMeta>;
+  /** Outbox of claude-engine threads (server/localoutbox.ts), ZeroClaw's shape; the broker sends its items itself. */
+  claudeOutbox: Record<string, GwOutbox>;
 };
 
 export type ClaudeMeta = {
@@ -81,7 +84,7 @@ export type ClaudeMeta = {
 };
 
 const FILE = `${DIR}/state.json`;
-export const state: State = { archived: {}, seen: {}, titled: {}, channelTitles: {}, titleRuns: {}, previews: {}, issues: {}, created: {}, resume: {}, outbox: {}, scheduled: {}, models: {}, inflight: {}, drafts: {}, fresh: crypto.randomUUID(), token: null, engines: {}, defaultEngine: "claude", claude: {}, ...read(FILE, {}) };
+export const state: State = { archived: {}, seen: {}, titled: {}, channelTitles: {}, titleRuns: {}, previews: {}, issues: {}, created: {}, resume: {}, outbox: {}, scheduled: {}, models: {}, inflight: {}, drafts: {}, fresh: crypto.randomUUID(), token: null, engines: {}, defaultEngine: "claude", claude: {}, claudeOutbox: {}, ...read(FILE, {}) };
 // Dropped features' keys in old state files.
 for (const k of ["queues", "paused", "unpinned", "unprocessed", "cron"]) delete (state as Record<string, unknown>)[k];
 
