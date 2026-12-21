@@ -1,6 +1,6 @@
 // Claude engine (Claude Agent SDK): one live `query` per claude-engine conversation, fed from a push queue so the broker
-// can start turns, steer the running one (no priority: folded in) or queue one after it (priority later) on the same
-// Claude Code process. The broker translates its messages into gateway-shaped frames (server/claudeframes.ts).
+// can start turns and steer the running one (folded in) on the same Claude Code process; messages queued as their own
+// turn wait in someclaw's outbox (server/localoutbox.ts). The broker translates its messages into gateway-shaped frames (server/claudeframes.ts).
 // Created lazily on a conversation's first turn (sessionId = conversation id; later queries `resume` it), closed after
 // IDLE_MS without a turn (one native claude process each, the VM has 6 GB; kept longer while background tasks run,
 // server/claudebackground.ts) and on shutdown.
@@ -148,11 +148,11 @@ export class ClaudeSession {
   }
 
   /** Sends a user message (starting the query if needed); returns its uuid (stamped back on the turn consuming it). */
-  push(content: Content, priority?: "later"): string {
+  push(content: Content): string {
     clearTimeout(this.idleTimer);
     this.idleWanted = false;
     const uuid = crypto.randomUUID();
-    this.inbox.push({ type: "user", message: { role: "user", content: content as SDKUserMessage["message"]["content"] }, parent_tool_use_id: null, uuid: uuid as `${string}-${string}-${string}-${string}-${string}`, ...(priority && { priority }) });
+    this.inbox.push({ type: "user", message: { role: "user", content: content as SDKUserMessage["message"]["content"] }, parent_tool_use_id: null, uuid: uuid as `${string}-${string}-${string}-${string}-${string}` });
     if (!this.q) this.start();
     this.wake?.();
     return uuid;

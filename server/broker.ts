@@ -10,12 +10,13 @@ import { RepoRules } from "./reporules";
 import { Translator, type SdkMsg } from "./claudeframes";
 import { isRateLimitFailure, rateLimitRecovery, resetAtMs, resetDelay, restoreAutonomousRecovery } from "./clauderatelimit";
 import { Pending, type Queued } from "./claudequeue";
+import { due, LocalOutbox } from "./localoutbox";
 import { askFrame, questionsOf, withAnswers } from "./claudeask";
 import type { CanUseTool, PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { generateTitle, TITLE_PREFIX } from "./title";
 import { onUsage, pollUsage, startUsagePoller, usage } from "./usage";
-import { anthropic, holdFor, parseLimits, parseParked, type Hold } from "../shared/limits";
-import { migrateLegacy, outboxBusy, outboxClient, OutboxError, RESUME_MARGIN_MS, retargetItems, routeMissing, toUi, unixSecs, type GwOutbox, type RunAs } from "./outbox";
+import { anthropic, engineHold, holdFor, parseLimits, parseParked, type Hold } from "../shared/limits";
+import { migrateLegacy, outboxBusy, outboxClient, OutboxError, RESUME_MARGIN_MS, retargetItems, routeMissing, toUi, unixSecs, type GwOutbox, type GwOutboxItem, type RunAs } from "./outbox";
 import { search } from "./search";
 import { cachedTodos, ghCommandRan, onTodos, setWatchers, warmTodos } from "./todos";
 import { configStatus, defaultModel, modelConfig, onConfig, onModels, refreshModels, reload, setConfigWatchers } from "./config";
@@ -151,6 +152,7 @@ const DOWN_RETRY_MS = 200;
 const convs = new Map<string, Conv>();
 /** History + list metadata of claude-engine threads (not gateway sessions). */
 const claudeStore = new ClaudeStore(`${DIR}/claude`, state.claude, { read, write }, save);
+const localBox = new LocalOutbox(state.claudeOutbox, save);
 const clients = new Set<ServerWebSocket<Client>>();
 let sessions: GatewaySession[] = [];
 let runningElsewhere = new Set<string>(); // running turns not followed here: channel turns (WhatsApp), until adopted
@@ -211,6 +213,7 @@ function conversations(): Conversation[] {
   const ids = new Set([
     ...[...convs.values()].filter((c) => c.status !== "idle").map((c) => c.id),
     ...[...outboxes.keys()],
+    ...localBox.ids(),
     ...Object.keys(state.resume),
     ...Object.keys(state.outbox),
     ...Object.keys(state.scheduled),
@@ -220,7 +223,7 @@ function conversations(): Conversation[] {
     if (session(id)) continue;
     const c = toConversation(id, undefined);
     // claude threads: listed once they have messages (or something runs), like gateway sessions
-    if (!claudeStore.has(id) || c.message_count || c.status !== "idle") list.push(c);
+    if (!claudeStore.has(id) || c.message_count || c.status !== "idle" || c.outbox || c.scheduled.length) list.push(c);
   }
   // Newest first by creation: stable order, so Ctrl+1-9 don't shift while conversations are active.
   return list.sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -746,7 +749,7 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   if (failed) carry = [];
   else if (h) carry = carry.filter((e) => !inRecentHistory(h, String(e.content ?? "")));
   // right away: a message sent now must not start a turn of its own while ZeroClaw runs the queued one
-  const queued = c.outboxNext.length > 0 || carry.length > 0;
+  const queued = c.outboxNext.length > 0 || carry.length > 0 || (claude && claudeAfterTurn(c, failed ? (error ?? (aborted ? "stopped by the user" : "turn failed")) : null));
   if (c.outboxNext.length) startOutboxTurn(c, c.outboxNext.shift()!, "started while the last turn finished here");
   else if (carry.length) {
     console.log(`broker: ${c.id}: ${carry.length} steer(s) queued as the next channel turn, waiting for it`);
@@ -761,7 +764,7 @@ async function finish(c: Conv, status: ConvStatus, error: string | null = null, 
   // Fallback (title on send failed): web chats from the user message even when the turn failed; channels only after a reply.
   if (h && (!failed || !channelOf(c.id))) autoTitle(c, h);
   if (queued) return;
-  // ZeroClaw sends the outbox's next item itself (outbox_sent), or pauses it after a failed/stopped turn
+  // ZeroClaw sends the outbox's next item itself (outbox_sent), or pauses it after a failed/stopped turn; claude: above
   if (c.cl) {
     if (c.status !== "running") c.cl.session.idle();
   } else closeWhenIdle(c);
@@ -818,7 +821,9 @@ async function startTurn(c: Conv, text: string) {
 // Conversations on Claude Code (Claude Agent SDK) instead of the gateway: one live query per conversation, its messages
 // translated into the same frames (server/claudeframes.ts), so record/onFrame/finish, tool logs, turn models and the UI
 // work as for ZeroClaw. History lives in someclaw's store (server/claudestore.ts): prompt at turn start, folded
-// steers when taken in, reply at the end. No outbox, holds, reset or model profiles here.
+// steers when taken in, reply at the end. Queued, held and scheduled messages wait in someclaw's own outbox
+// (server/localoutbox.ts, ZeroClaw's rules: one turn each, paused after a failed/stopped turn), sent from here when the
+// thread is free (claudeDispatch). No reset or model profiles here.
 
 type ClaudeConv = {
   session: ClaudeSession;
@@ -836,12 +841,8 @@ type ClaudeConv = {
   base?: number;
   /** Stop sent: the turn ends with the interrupt's result (or the hard-stop fallback). */
   stopTimer?: Timer;
-  /** Queued turn begun here at a result: fails when the CLI shows no activity for it in time. */
-  startTimer?: Timer;
 };
 
-/** Queued turn begun at a result but nothing from the CLI this long: it never started (folded into the last one?). */
-const CLAUDE_QUEUED_START_MS = 60_000;
 /** No result this long after a stop: the claude process is killed and the turn ended here. */
 const STOP_GRACE_MS = 15_000;
 /** Restart recovery (state.inflight): resumed when the turn started this recently, at most this often per turn. */
@@ -863,7 +864,7 @@ function setEngine(id: string, engine: Engine, who: string, fail: Fail) {
   // the Agent SDK uses the conversation id as its session id, which must be a UUID
   if (engine === "claude" && !UUID_RE.test(id)) return fail(`engine: claude needs a UUID conversation id, got ${id}`);
   const c = convs.get(id);
-  const used = !!session(id)?.message_count || !!claudeStore.get(id)?.message_count || (c && c.status !== "idle") || outboxes.has(id);
+  const used = !!session(id)?.message_count || !!claudeStore.get(id)?.message_count || (c && c.status !== "idle") || outboxes.has(id) || localBox.has(id);
   if (used) return fail(`engine: conversation ${id} already has messages, its engine is fixed`);
   if (channelOf(id)) return fail("engine: channel conversations always run on zeroclaw");
   if (engine === "claude") state.engines[id] = "claude";
@@ -922,15 +923,19 @@ function startClaude(c: Conv, text: string, extra: { time?: string } = {}) {
   if (!claudeStore.get(c.id)?.name) autoTitle(c, [{ role: "user", content: text, created_at: new Date().toISOString() }]);
 }
 
-/** Composer/handoff message into a claude conversation. Idle: a new turn. Running: answers an open question, else
- * steer (folded into the running turn) or later (its own turn after it, Ctrl+Enter / handoffs). */
-async function claudeSend(c: Conv, text: string, kind: "steer" | "later", fail: Fail): Promise<string | undefined> {
+/** Composer/handoff message into a claude conversation. Idle: a new turn, or held in the outbox while the plan's usage
+ * window is full. Running: join (Enter) answers an open question, else steers into the turn; no join (Ctrl+Enter,
+ * handoffs) waits in the outbox as a turn of its own after this one. */
+async function claudeSend(c: Conv, text: string, join: boolean, fail: Fail): Promise<string | undefined> {
   if (c.status !== "running") {
+    const hold = engineHold("claude", null, usage().windows, []);
+    if (hold) return holdMessage(c.id, text, hold, join, fail);
     startClaude(c, text);
     return "started a turn";
   }
+  if (!join) return (await outboxAdd(c.id, text, null, "queued after the running claude turn", fail)) ? "queued after rocky's running turn (outbox)" : undefined;
   const q = openQuestion(c);
-  if (q && kind === "steer") {
+  if (q) {
     try {
       await answer(c, q, text);
       return "answered rocky's question";
@@ -939,24 +944,19 @@ async function claudeSend(c: Conv, text: string, kind: "steer" | "later", fail: 
     }
   }
   const cl = claudeConv(c);
-  if (!cl.session.alive) return void fail(`${kind === "steer" ? "steer" : "queue"}: the running turn's claude process is gone`);
-  const uuid = cl.session.push(userContent(text), kind === "later" ? "later" : undefined);
-  cl.pending.add({ uuid, text, kind });
-  record(c, { type: "user", content: text, steer: true, ...(kind === "later" && { next_turn: true }), uuid, time: new Date().toISOString() });
-  console.log(`broker: ${c.id}: ${kind === "steer" ? "steer into the running claude turn" : "queued after the running claude turn"} (${cl.pending.size} waiting)`);
+  if (!cl.session.alive) return void fail("steer: the running turn's claude process is gone");
+  const uuid = cl.session.push(userContent(text));
+  cl.pending.add({ uuid, text });
+  record(c, { type: "user", content: text, steer: true, uuid, time: new Date().toISOString() });
+  console.log(`broker: ${c.id}: steer into the running claude turn (${cl.pending.size} not taken in yet)`);
   broadcastList();
-  return kind === "steer" ? "steered into the running turn" : "queued after rocky's running turn";
+  return "steered into the running turn";
 }
 
-/** A queued message the running turn took in (steer, or a later one drained into it): stored, shown as steered. */
+/** A steer the running turn took in: stored. */
 function foldIn(c: Conv, q: Queued) {
   claudeStore.append(c.id, "user", q.text);
-  const e = c.turn.find((e) => e.type === "user" && e.uuid === q.uuid);
-  if (e?.next_turn) {
-    delete e.next_turn;
-    void pushSnapshot(c.id);
-  }
-  console.debug(`broker: ${c.id}: ${q.kind} message ${q.uuid} taken into the running turn`);
+  console.debug(`broker: ${c.id}: steer ${q.uuid} taken into the running turn`);
 }
 
 function onClaude(c: Conv, m: SdkMsg) {
@@ -973,8 +973,6 @@ function onClaude(c: Conv, m: SdkMsg) {
       console.log(`broker: ${c.id}: Claude Code rate-limit status ${String(status)}, reset ${new Date(reset).toISOString()}`);
     }
   }
-  // the CLI is working on a turn (a queued one did start)
-  if (Translator.activity(m) || m.subtype === "init" || m.subtype === "api_retry") clearTimeout(cl.startTimer);
   if (m.type === "system") {
     if (m.subtype === "init" && !claudeStore.get(c.id)?.started) {
       claudeStore.update(c.id, { started: true });
@@ -1063,30 +1061,17 @@ function claudeResult(c: Conv, m: SdkMsg) {
   cl.rateLimitEventResetAt = undefined;
   const streamed = cl.tr.pendingText.trim();
   const [f] = cl.tr.translate(m);
-  const { folded, next } = cl.pending.settle();
-  for (const q of folded) foldIn(c, q);
+  for (const q of cl.pending.settle()) foldIn(c, q);
   const u = (m.usage ?? {}) as Record<string, number>;
   console.log(
     `broker: ${c.id}: claude turn ${m.subtype}${m.terminal_reason ? ` (${m.terminal_reason})` : ""} in ${m.duration_ms ?? "?"} ms, ${m.num_turns ?? "?"} calls, ` +
       `in ${u.input_tokens ?? "?"} + cache read ${u.cache_read_input_tokens ?? "?"} / write ${u.cache_creation_input_tokens ?? "?"}, out ${u.output_tokens ?? "?"}; ` +
-      `queued_turn_count ${m.queued_turn_count ?? "-"}, ${next.length} queued here`,
+      `queued_turn_count ${m.queued_turn_count ?? "-"}`,
   );
   if (f?.type === "done") claudeStore.append(c.id, "assistant", String(f.full_response ?? "").trim() || streamed || "(no reply)");
   else if (f?.type === "aborted") claudeStore.append(c.id, "assistant", streamed ? `${streamed}\n\n[interrupted by user]` : "[interrupted by user]");
   else if (f?.type === "error") console.error(`broker: claude-error ${c.id}: ${JSON.stringify(m.errors ?? m.result ?? m.subtype)}`);
-  if (f) onFrame(c, f); // ends the turn (finish's sync part runs now)
-  if (!next.length) return;
-  // the CLI drains everything queued into one next turn: followed as one
-  begin(c, next.map((q) => q.text).join("\n\n"));
-  console.log(`broker: ${c.id}: queued claude turn follows (${next.length} message(s))`);
-  const gen = c.gen;
-  cl.startTimer = setTimeout(() => {
-    if (c.gen !== gen || c.status !== "running" || c.finishing) return;
-    const error = `claude: queued turn didn't start within ${CLAUDE_QUEUED_START_MS / 1000}s`;
-    console.error(`broker: ${c.id}: ${error}`);
-    record(c, { type: "error", message: error });
-    void finish(c, "error", error);
-  }, CLAUDE_QUEUED_START_MS);
+  if (f) onFrame(c, f); // ends the turn; finish starts the outbox's next item
 }
 
 /** The query ended (idle close, crash, killed): a running turn ends with it. */
@@ -1098,14 +1083,13 @@ function claudeEnded(c: Conv, error: string | null) {
     console.warn(`broker: ${c.id}: Claude Code query closed while rate-limit turn is parked; preserving the scheduled resume`);
     return;
   }
-  clearTimeout(cl.startTimer);
   for (const resolve of cl.asks.values()) resolve(null);
   const lost = cl.pending.clear();
   const stopped = cl.tr.interrupted;
   const streamed = cl.tr.pendingText.trim();
   cl.tr.reset();
   if (c.status !== "running" || c.finishing) {
-    if (lost.length) console.warn(`broker: ${c.id}: ${lost.length} queued claude message(s) dropped with the query`);
+    if (lost.length) console.warn(`broker: ${c.id}: ${lost.length} claude steer(s) dropped with the query`);
     return;
   }
   if (stopped) {
@@ -1113,7 +1097,7 @@ function claudeEnded(c: Conv, error: string | null) {
     record(c, { type: "aborted" });
     return void finish(c, "idle", null, true);
   }
-  const why = `claude: ${error ?? "query closed mid-turn"}${lost.length ? ` (${lost.length} queued message(s) not sent)` : ""}`;
+  const why = `claude: ${error ?? "query closed mid-turn"}${lost.length ? ` (${lost.length} steer(s) not taken in)` : ""}`;
   record(c, { type: "error", message: why });
   void finish(c, "error", why);
 }
@@ -1886,8 +1870,47 @@ const MIGRATE_RETRY_MS = 60_000;
 
 const legacyPending = () => Object.keys(state.resume).length + Object.keys(state.outbox).length + Object.keys(state.scheduled).length > 0;
 
+type Awaitable<T> = T | Promise<T>;
+/** One outbox per conversation, ZeroClaw's (gateway REST, it sends the items) or someclaw's own for claude threads
+ * (persisted here, sent by claudeDispatch): same items and rules, so queueing, holds, schedule, Edit and Now share code. */
+type OutboxStore = {
+  name: string;
+  cached(id: string): GwOutbox | undefined;
+  enqueue(id: string, content: string, sendAt: number | null): Awaitable<GwOutboxItem>;
+  patch(id: string, item: string, p: { content?: string; send_at?: number | null }): Awaitable<GwOutboxItem>;
+  remove(id: string, item: string): Awaitable<unknown>;
+  resume(id: string): Awaitable<GwOutbox>;
+  /** After a change made here: fresh copy from ZeroClaw, or (claude) the list + whatever can go now. */
+  changed(id: string): void;
+};
+
+const gwStore: OutboxStore = {
+  name: "ZeroClaw's outbox",
+  cached: (id) => outboxes.get(id),
+  enqueue: (id, content, sendAt) => gwOutbox.enqueue(id, content, sendAt, runAs(id)),
+  patch: (id, item, p) => gwOutbox.patch(id, item, p),
+  remove: (id, item) => gwOutbox.remove(id, item),
+  resume: (id) => gwOutbox.resume(id),
+  changed: (id) => void syncOutbox(id),
+};
+
+const localStore: OutboxStore = {
+  name: "someclaw's outbox",
+  cached: (id) => (localBox.has(id) ? localBox.get(id) : undefined),
+  enqueue: (id, content, sendAt) => localBox.enqueue(id, content, sendAt),
+  patch: (id, item, p) => localBox.patch(id, item, p),
+  remove: (id, item) => localBox.remove(id, item),
+  resume: (id) => localBox.resume(id),
+  changed: (id) => {
+    broadcastList();
+    claudeDispatch(conv(id), "outbox changed");
+  },
+};
+
+const storeFor = (id: string) => (engineOf(id) === "claude" ? localStore : gwStore);
+
 function outboxOf(id: string) {
-  const ui = toUi(outboxes.get(id), usage().windows);
+  const ui = toUi(storeFor(id).cached(id), usage().windows);
   const legacy = legacyItems(id);
   if (!legacy.length) return ui;
   const held = ui.outbox?.held ?? `not in ZeroClaw's outbox yet (${migrateError ?? "migrating"}): nothing sends these until they moved, Edit takes one back`;
@@ -2025,12 +2048,13 @@ function startOutboxTurn(c: Conv, text: string | null, what: string) {
 
 /** New outbox item (sendAt: unix seconds, null = when the session is free). False: refused (fail got the error). */
 async function outboxAdd(id: string, text: string, sendAt: number | null, why: string, fail: Fail): Promise<boolean> {
+  const store = storeFor(id);
   try {
-    const item = await gwOutbox.enqueue(id, text, sendAt, runAs(id));
+    const item = await store.enqueue(id, text, sendAt);
     itemText.set(item.id, text);
     noteFirst(id, text);
-    console.log(`broker: ${id}: ${why}: item ${item.id} into ZeroClaw's outbox${sendAt !== null ? `, send_at ${new Date(sendAt * 1000).toISOString()}` : ""}`);
-    void syncOutbox(id);
+    console.log(`broker: ${id}: ${why}: item ${item.id} into ${store.name}${sendAt !== null ? `, send_at ${new Date(sendAt * 1000).toISOString()}` : ""}`);
+    store.changed(id);
     return true;
   } catch (e) {
     console.error(`broker: ${id}: ${why}: outbox enqueue failed (${e instanceof OutboxError ? `${e.status} ${e.code}` : msg(e)})`);
@@ -2049,17 +2073,18 @@ async function retargetOutbox(id: string) {
   }
 }
 
-/** Message while the conversation's provider is limited (holdFor): into ZeroClaw's outbox instead of a turn that only
+/** Message while the conversation's provider is limited (engineHold): into the outbox instead of a turn that only
  * gets parked. Full usage window: sent at its reset (+ margin); 429: when free (ZeroClaw waits for that limit itself).
  * join (composer Enter = steer): appended to the last outbox item instead (one turn with it). */
 async function holdMessage(id: string, text: string, hold: Hold, join: boolean, fail: Fail): Promise<string | undefined> {
-  const last = join ? outboxes.get(id)?.items.at(-1) : undefined;
+  const store = storeFor(id);
+  const last = join ? store.cached(id)?.items.at(-1) : undefined;
   if (last) {
     try {
-      const item = await gwOutbox.patch(id, last.id, { content: joinMessages(last.content, text) });
+      const item = await store.patch(id, last.id, { content: joinMessages(last.content, text) });
       itemText.set(item.id, item.content);
       console.log(`broker: ${id}: Enter-steer at a hold joined into outbox item ${last.id}, one turn`);
-      void syncOutbox(id);
+      store.changed(id);
       return "joined into the last queued message";
     } catch (e) {
       if (!(e instanceof OutboxError && e.code === "outbox_item_not_found")) {
@@ -2071,12 +2096,12 @@ async function holdMessage(id: string, text: string, hold: Hold, join: boolean, 
   }
   const sendAt = hold.source === "usage" ? unixSecs(Date.parse(hold.at) + RESUME_MARGIN_MS) : null;
   const why = hold.source === "usage" ? `held, ${hold.window} usage full until ${hold.at}` : `held, ${hold.provider} rate limited until ${hold.at}`;
-  return (await outboxAdd(id, text, sendAt, why, fail)) ? "queued until the rate limit resets (ZeroClaw's outbox)" : undefined;
+  return (await outboxAdd(id, text, sendAt, why, fail)) ? `queued until the rate limit resets (${store.name})` : undefined;
 }
 
 /** "Send at the next session / weekly reset" with usage left: an outbox item with send_at. Anthropic only. */
 async function schedule(id: string, text: string, window: string, fail: Fail) {
-  const provider = providerOf(id);
+  const provider = engineOf(id) === "claude" ? null : providerOf(id);
   const refuse = (why: string) => void fail(`schedule: ${why}`);
   if (!anthropic(provider)) return refuse(`runs on ${provider}: Anthropic usage resets don't apply to it`);
   const w = usage().windows.find((w) => w.key === window);
@@ -2087,10 +2112,46 @@ async function schedule(id: string, text: string, window: string, fail: Fail) {
   await outboxAdd(id, text, unixSecs(at), `scheduled for the ${window} reset`, fail);
 }
 
-// Usage for the sidebar, and what holds decide on. Polled while a browser is open.
+const dispatchTimers = new Map<string, Timer>();
+
+/** Free claude thread: its outbox's next due item starts as a turn (one item per turn), else a wake-up at the next
+ * timed one. Paused or empty: nothing. True: a turn started. */
+function claudeDispatch(c: Conv, why: string): boolean {
+  clearTimeout(dispatchTimers.get(c.id));
+  dispatchTimers.delete(c.id);
+  if (c.status === "running" || c.finishing) return false;
+  const next = due(localStore.cached(c.id));
+  if (!next) return false;
+  if ("at" in next) {
+    // capped delays fire early: the next call re-arms for the rest
+    dispatchTimers.set(c.id, setTimeout(() => claudeDispatch(c, "send time reached"), resetDelay(next.at)));
+    console.debug(`broker: ${c.id}: next outbox item due ${new Date(next.at).toISOString()} (${why})`);
+    return false;
+  }
+  localBox.remove(c.id, next.item.id);
+  itemText.delete(next.item.id);
+  console.log(`broker: ${c.id}: outbox item ${next.item.id} starts a claude turn (${why}, ${localBox.get(c.id).items.length} left)`);
+  startClaude(c, next.item.content);
+  flush(); // item gone + turn inflight on disk together: a restart now resumes the turn, never sends the item twice
+  return true;
+}
+
+/** A claude turn ended (failure: why it failed or was stopped). Failed: what waits stays paused until Resume, like
+ * ZeroClaw's outbox; else the next item starts. True: a turn started. */
+function claudeAfterTurn(c: Conv, failure: string | null): boolean {
+  if (failure === null) return claudeDispatch(c, "last turn ended");
+  if (localBox.pause(c.id, failure)) console.log(`broker: ${c.id}: outbox paused, ${localBox.get(c.id).items.length} item(s) wait for Resume (${failure})`);
+  return false;
+}
+
+// Usage for the sidebar, and what holds decide on. Polled while a browser is open or claude messages wait for a reset.
 onUsage(() => broadcastUsage());
-startUsagePoller(() => clients.size > 0);
+startUsagePoller(() => clients.size > 0 || localBox.ids().length > 0);
 recoverInflight();
+for (const id of localBox.ids()) {
+  if (engineOf(id) !== "claude") console.warn(`broker: ${id}: someclaw outbox on a ${engineOf(id)} conversation, left alone`);
+  else claudeDispatch(conv(id), "someclaw started");
+}
 
 
 // Failed titles retry after TITLE_RETRY_MS (e.g. titler agent missing until zeroclaw-config is merged), not every poll.
@@ -2192,7 +2253,7 @@ async function sendText(id: string, raw: string, fail: Fail, join = false): Prom
   const text = raw.trim();
   if (!text) return;
   if (id === state.fresh) rotateFresh();
-  if (engineOf(id) === "claude") return claudeSend(conv(id), text, join ? "steer" : "later", fail);
+  if (engineOf(id) === "claude") return claudeSend(conv(id), text, join, fail);
   const ro = await notListed();
   if (ro) return void fail(ro);
   const c = conv(id);
@@ -2273,7 +2334,7 @@ async function enqueue(id: string, raw: string, fail: Fail): Promise<string | un
   const text = raw.trim();
   if (!text) return;
   if (id === state.fresh) rotateFresh();
-  if (engineOf(id) === "claude") return claudeSend(conv(id), text, "later", fail);
+  if (engineOf(id) === "claude") return claudeSend(conv(id), text, false, fail);
   const ro = await notListed();
   if (ro) return void fail(ro);
   const c = conv(id);
@@ -2350,8 +2411,7 @@ export const archivedThreads = () => ({ archived: { ...state.archived } });
 
 /** fail: refuse `m` (message with a nonce: rejected, the browser gives its text back; else a plain error). */
 async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message: string) => void = (message) => send(ws, { type: "error", message })) {
-  // claude threads: no ZeroClaw outbox, rate-limit holds, reset or model profiles (yet)
-  if ((m.type === "schedule" || m.type === "flush" || m.type === "unqueue" || m.type === "reset" || m.type === "model") && engineOf(m.id) === "claude")
+  if ((m.type === "reset" || m.type === "model") && engineOf(m.id) === "claude")
     return fail(`${m.type}: not supported on the claude engine yet`);
   if (m.type === "schedule" && m.id === state.fresh && m.text.trim()) rotateFresh();
   switch (m.type) {
@@ -2408,28 +2468,31 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
         migratedAt = 0;
         void refresh();
       }
+      const store = storeFor(m.id);
       try {
         if (m.item?.startsWith("legacy:")) return fail("send now: not in ZeroClaw's outbox yet (migration retrying), Edit takes it back");
         if (m.item) {
-          await gwOutbox.patch(m.id, m.item, { send_at: null });
-          console.log(`broker: ${m.id}: outbox item ${m.item} sends when free instead of at its time (${ws.data.ua}, provider ${providerOf(m.id) ?? "unknown"})`);
-        } else if (outboxes.get(m.id)?.paused) {
-          setOutbox(m.id, await gwOutbox.resume(m.id));
-          console.log(`broker: ${m.id}: outbox resumed (${ws.data.ua})`);
+          await store.patch(m.id, m.item, { send_at: null });
+          console.log(`broker: ${m.id}: outbox item ${m.item} sends when free instead of at its time (${ws.data.ua}, ${engineOf(m.id) === "claude" ? "claude engine" : `provider ${providerOf(m.id) ?? "unknown"}`})`);
+        } else if (store.cached(m.id)?.paused) {
+          await store.resume(m.id);
+          console.log(`broker: ${m.id}: ${store.name} resumed (${ws.data.ua})`);
         } else if (!legacyItems(m.id).length) return fail("send now: nothing waiting");
       } catch (e) {
         console.error(`broker: ${m.id}: send now failed (${e instanceof OutboxError ? `${e.status} ${e.code}` : msg(e)})`);
         return fail(`send now: ${msg(e)}`);
       }
-      return void syncOutbox(m.id);
+      return store.changed(m.id);
     }
 
     case "schedule": {
       const text = m.text.trim();
       if (!text) return;
-      const ro = await notListed();
-      if (ro) return fail(ro);
-      await refreshModels();
+      if (engineOf(m.id) !== "claude") {
+        const ro = await notListed();
+        if (ro) return fail(ro);
+        await refreshModels();
+      }
       return schedule(m.id, text, m.window, fail);
     }
 
@@ -2439,14 +2502,15 @@ async function handle(ws: ServerWebSocket<Client>, m: ClientMsg, fail: (message:
         console.log(`broker: ${m.id}: not yet migrated message ${m.item} taken back (${ws.data.ua})`);
         return broadcastList();
       }
+      const store = storeFor(m.id);
       try {
-        await gwOutbox.remove(m.id, m.item);
-        console.log(`broker: ${m.id}: outbox item ${m.item} taken back (${ws.data.ua})`);
+        await store.remove(m.id, m.item);
+        console.log(`broker: ${m.id}: ${store.name} item ${m.item} taken back (${ws.data.ua})`);
       } catch (e) {
         console.error(`broker: ${m.id}: outbox delete ${m.item} failed (${e instanceof OutboxError ? `${e.status} ${e.code}` : msg(e)})`);
         fail(`unqueue: ${msg(e)}${e instanceof OutboxError && e.code === "outbox_item_not_found" ? " (already sent?)" : ""}`);
       }
-      return void syncOutbox(m.id);
+      return store.changed(m.id);
     }
 
     case "search": {

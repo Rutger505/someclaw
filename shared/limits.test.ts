@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { anthropic, holdFor, parseLimits, parseParked } from "./limits";
+import { anthropic, engineHold, holdFor, parseLimits, parseParked } from "./limits";
 import type { UsageWindow } from "./protocol";
 
 const NOW = Date.parse("2026-12-06T14:00:00Z");
@@ -51,4 +51,16 @@ test("parseLimits keeps well-formed providers", () => {
   expect(parseLimits({ providers: [{ provider: "openai.free14", resume_at: "2026-12-06T14:30:00Z", noted_at: "x" }, { provider: 3 }, { provider: "a.b", resume_at: "nope" }], parked: [] })).toEqual([{ provider: "openai.free14", resume_at: "2026-12-06T14:30:00Z" }]);
   expect(parseLimits(null)).toEqual([]);
   expect(parseLimits({ error: "not found" })).toEqual([]);
+});
+
+describe("engineHold", () => {
+  const limit = [{ provider: "openai.free14", resume_at: "2026-12-06T15:00:00Z" }];
+  test("claude threads: held by a full plan window whatever the provider, never by ZeroClaw's 429s", () => {
+    expect(engineHold("claude", "openai.free14", full, limit, NOW)?.source).toBe("usage");
+    expect(engineHold("claude", "openai.free14", [], limit, NOW)).toBeNull();
+  });
+  test("zeroclaw threads: per provider as holdFor", () => {
+    expect(engineHold("zeroclaw", "openai.free14", full, limit, NOW)?.source).toBe("429");
+    expect(engineHold("zeroclaw", "openai.free14", full, [], NOW)).toBeNull();
+  });
 });
